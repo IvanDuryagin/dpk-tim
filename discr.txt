@@ -1,0 +1,35 @@
+cd "C:/Users/durya/OneDrive/Рабочий стол/vent-calc"
+docker compose up -d --build
+
+docker compose down
+
+http://localhost:8080/
+
+http://localhost:8080/login.html
+Логин: admin
+Пароль: admin123
+
+# Статус контейнеров — оба должны быть Up
+docker compose ps
+
+# Логи бэкенда (Go) — последние 50 строк
+docker compose logs --tail=50 app
+
+# Логи бэкенда в реальном времени (Ctrl+C для выхода)
+docker compose logs -f app
+
+# Логи базы
+docker compose logs --tail=50 db
+
+# ОСТОРОЖНО: удалит ВСЕ данные из БД
+docker compose down -v
+
+# Перезапуск сеанса в консоли браузера
+localStorage.clear();
+sessionStorage.clear();
+location.href = 'login.html';
+
+# 1. Перезапусти контейнер (обнулит все серверные сессии)
+docker compose restart app
+# 2. В браузере: F12 → Console
+localStorage.clear(); location.href = 'login.html';
