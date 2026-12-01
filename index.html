@@ -94,6 +94,14 @@
                 <span class="btn-text">Выноска</span>
             </button>
 
+            <button class="btn btn-outline" id="annotation-delete" onclick="deleteSelectedAnnotation()" title="Удалить последнюю аннотацию (Delete)" disabled>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+                <span class="btn-text">Удалить</span>
+            </button>
+
             <button class="btn btn-outline" id="measure-clear" onclick="clearMeasurements()" title="Очистить все измерения" disabled>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <polyline points="3 6 5 6 21 6"></polyline>
@@ -240,6 +248,31 @@
     </main>
 
     <div id="toast-container" class="toast-container"></div>
+
+    <!-- Универсальное модальное окно: разметка одна на всё приложение,
+         поля формы и заголовок подставляет app.js (см. openModal) -->
+    <div id="app-modal" class="modal-overlay" hidden>
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+            <div class="modal-head">
+                <h2 class="modal-title" id="modal-title">Ввод данных</h2>
+                <button type="button" class="modal-close" data-modal-cancel title="Закрыть" aria-label="Закрыть">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <line x1="18" y1="6" x2="6" y2="18"></line>
+                        <line x1="6" y1="6" x2="18" y2="18"></line>
+                    </svg>
+                </button>
+            </div>
+
+            <form id="modal-form" class="modal-form" novalidate>
+                <div id="modal-body" class="modal-body"></div>
+                <p id="modal-error" class="modal-error" role="alert" hidden></p>
+                <div class="modal-actions">
+                    <button type="button" class="btn btn-outline" id="modal-cancel" data-modal-cancel>Отмена</button>
+                    <button type="submit" class="btn btn-primary" id="modal-submit">Сохранить</button>
+                </div>
+            </form>
+        </div>
+    </div>
 
     <script type="module" src="app.js"></script>
 </body>

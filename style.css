@@ -16,6 +16,10 @@
 
     --grid-minor: rgba(255, 255, 255, 0.03);
     --grid-major: rgba(255, 255, 255, 0.08);
+
+    /* Поверхность модальных окон и полей ввода (не просвечивает сквозь overlay) */
+    --bg-modal: #131a24;
+    --bg-input: rgba(255, 255, 255, 0.06);
 }
 
 body.light-theme {
@@ -31,6 +35,9 @@ body.light-theme {
 
     --grid-minor: rgba(15, 23, 42, 0.04);
     --grid-major: rgba(15, 23, 42, 0.08);
+
+    --bg-modal: #ffffff;
+    --bg-input: rgba(15, 23, 42, 0.04);
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; font-family: var(--font-main); }
@@ -828,7 +835,9 @@ body.light-theme .measure-hint {
     padding: 12px 14px;
     border-radius: var(--radius-card);
     border: 1px solid var(--border);
-    background: rgba(15, 23, 42, 0.82);
+    /* Поверхность как у модальных окон (--bg-modal), а не отдельный тёмно-синий:
+       панель стоит поверх 3D-вида, поэтому фон полупрозрачный + blur */
+    background: rgba(19, 26, 36, 0.92);
     backdrop-filter: blur(12px);
     box-shadow: var(--shadow-card);
     color: var(--text-main);
@@ -944,4 +953,174 @@ body.light-theme .section-panel {
 
 body.section-on .section-value {
     color: var(--accent);
+}
+
+/* ==================== Модальные окна ==================== */
+
+/* Одна «универсальная» разметка на всё приложение: ввод текста выноски,
+   его редактирование и заполнение штампа перед экспортом в PDF */
+.modal-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 2000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(2, 6, 23, 0.62);
+    backdrop-filter: blur(6px);
+    animation: modalOverlayIn 0.18s ease;
+}
+
+.modal-overlay[hidden] { display: none; }
+
+.modal {
+    width: min(480px, 100%);
+    max-height: calc(100vh - 48px);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg-modal);
+    color: var(--text-main);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+    animation: modalCardIn 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 18px 22px 14px 22px;
+    border-bottom: 1px solid var(--border);
+}
+
+.modal-title {
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--text-main);
+}
+
+.modal-close {
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: background var(--transition), color var(--transition);
+}
+
+.modal-close svg { width: 16px; height: 16px; }
+.modal-close:hover { background: var(--accent-soft); color: var(--text-main); }
+.modal-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.modal-form {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+}
+
+.modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 18px 22px;
+    overflow-y: auto;
+}
+
+/* Штамп: наименование во всю ширину, остальные графы — в две колонки */
+.modal-body.is-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px 16px;
+}
+
+.modal-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+
+.modal-field.is-wide { grid-column: 1 / -1; }
+
+.modal-field-label {
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+}
+
+.modal-input {
+    width: 100%;
+    padding: 10px 12px;
+    font-family: var(--font-main);
+    font-size: 0.92rem;
+    color: var(--text-main);
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-input);
+    outline: none;
+    transition: border-color var(--transition), box-shadow var(--transition);
+}
+
+.modal-input::placeholder { color: var(--text-muted); }
+
+.modal-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+textarea.modal-input {
+    min-height: 92px;
+    resize: vertical;
+    line-height: 1.45;
+}
+
+.modal-error {
+    margin: 0 22px 4px 22px;
+    color: #ef4444;
+    font-size: 0.85rem;
+    line-height: 1.35;
+}
+
+.modal-error[hidden] { display: none; }
+
+.modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 10px;
+    padding: 14px 22px 18px 22px;
+    border-top: 1px solid var(--border);
+    flex-shrink: 0;
+}
+
+.modal-actions .btn-primary { min-width: 130px; }
+
+/* «Отмена» скрыта в окнах, где её роль уже играют крестик и Esc */
+.modal-actions .btn[hidden] { display: none; }
+
+body.light-theme .modal-overlay {
+    background: rgba(15, 23, 42, 0.35);
+}
+
+@keyframes modalOverlayIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+
+@keyframes modalCardIn {
+    from { opacity: 0; transform: translateY(12px) scale(0.98); }
+    to { opacity: 1; transform: none; }
 }

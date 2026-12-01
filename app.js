@@ -48,6 +48,12 @@ measureGroup.name = 'measurements';
 const calloutGroup = new THREE.Group();
 calloutGroup.name = 'callouts';
 
+// Временные чёрные рёбра стиля «Чертёж»: существуют только на время снимка
+// кадра для PDF (см. applyDrawingStyle / restoreDrawingStyle)
+const exportEdgeGroup = new THREE.Group();
+exportEdgeGroup.name = 'export-edges';
+exportEdgeGroup.visible = false;
+
 // Точка-подсказка привязки к вершине. Держим её в отдельной группе,
 // чтобы она не участвовала в подсчёте и очистке аннотаций.
 const snapIndicatorGroup = new THREE.Group();
@@ -65,8 +71,17 @@ const calloutState = {
     active: false,          // режим выноски включён
     anchor: null,           // точка привязки к элементу (Vector3)
     anchorMesh: null,       // элемент, к которому привязана выноска
-    previewGroup: null      // группа с «резиновой» выноской до курсора
+    previewGroup: null,     // группа с «резиновой» выноской до курсора
+    awaitingText: false     // открыто модальное окно ввода текста
 };
+
+// Выбранная (подсвеченная красным) аннотация: размер или выноска.
+// Клик по готовой линии/подписи выбирает её, Delete/Backspace — удаляет.
+let selectedAnnotation = null;
+const ANNOTATION_SELECT_COLOR = 0xef4444;
+const ANNOTATION_SELECT_TEXT = '#dc2626';
+// Радиус попадания по линиям и подписям аннотаций (пиксели экрана)
+const ANNOTATION_PICK_PIXELS = 7;
 
 const MEASURE_COLOR = 0x20bf6b;
 // Высота подписи на экране — доля от высоты вьюпорта
@@ -328,6 +343,8 @@ function initScene() {
     scene.add(measureGroup);
     // Выноски — отдельная группа: прячутся/чистятся независимо от размеров
     scene.add(calloutGroup);
+    // Чёрные рёбра для экспорта в PDF (пустая группа, наполняется на время снимка)
+    scene.add(exportEdgeGroup);
     // Точка-подсказка привязки к вершине — тоже вне модели и вне measureGroup
     scene.add(snapIndicatorGroup);
     // Плоскость-заливка среза живёт в собственной сцене: её рисуем отдельным
@@ -357,6 +374,8 @@ function initScene() {
     renderer.domElement.addEventListener('mousedown', onCanvasMouseDown);
     renderer.domElement.addEventListener('mouseup', onCanvasMouseUp);
     renderer.domElement.addEventListener('mousemove', onCanvasMouseMove);
+    // Двойной клик по выноске — редактирование её текста в модальном окне
+    renderer.domElement.addEventListener('dblclick', onCanvasDoubleClick);
     // Курсор ушёл с канвы — прячем точку-подсказку привязки
     renderer.domElement.addEventListener('mouseleave', onCanvasMouseLeave);
 
@@ -1065,6 +1084,17 @@ function handleCanvasClick(event) {
     setMouseFromEvent(event);
     raycaster.setFromCamera(mouse, camera);
 
+    // Клик по уже готовой аннотации (линия или подпись) — выбираем её:
+    // так работают удаление по Delete/Backspace и правка текста выноски.
+    // В режимах инструментов клики принадлежат инструменту, иначе точку
+    // измерения нельзя было бы поставить рядом с готовым размером.
+    const annotation = measureState.active || calloutState.active ? null : pickAnnotation(event);
+    if (annotation) {
+        selectAnnotation(annotation);
+        return;
+    }
+    clearAnnotationSelection();
+
     // В режиме линейки клик ставит точку измерения — выделение и изоляция
     // не срабатывают вообще
     if (measureState.active) {
@@ -1489,6 +1519,213 @@ function setupModelColorSelect() {
     select.addEventListener('change', () => setModelColor(select.value));
 }
 
+// ==================== Модальные окна (универсальные) ====================
+// Одна разметка в index.html (#app-modal) на все сценарии: поля описываются
+// схемой, поэтому окно используют ввод текста выноски, его редактирование и
+// заполнение штампа перед экспортом в PDF.
+
+let modalState = null;
+
+function isModalOpen() {
+    return modalState !== null;
+}
+
+function getModalElement(id) {
+    return document.getElementById(id);
+}
+
+// options: { title, confirmLabel, cancelLabel, hideCancel, layout: 'grid', fields, validate }
+// field:   { name, label, type: 'text' | 'textarea', value, placeholder, width: 'full' }
+// Возвращает Promise: объект со значениями полей либо null при отмене.
+// hideCancel — для окон, где «Отмена» дублирует крестик и Esc (текст выноски).
+function openModal(options = {}) {
+    const root = getModalElement('app-modal');
+    const form = getModalElement('modal-form');
+    const body = getModalElement('modal-body');
+    const title = getModalElement('modal-title');
+    const submit = getModalElement('modal-submit');
+    const cancel = getModalElement('modal-cancel');
+    const error = getModalElement('modal-error');
+
+    if (!root || !form || !body || !title || !submit || !cancel || !error) {
+        // Разметка окна не загружена — не блокируем основной сценарий
+        return Promise.resolve(null);
+    }
+
+    // Предыдущее окно (если ещё открыто) закрываем как «Отмену»
+    if (modalState) closeModal(null);
+
+    const fields = (options.fields || []).map((field) => ({ ...field }));
+
+    modalState = {
+        fields,
+        validate: typeof options.validate === 'function' ? options.validate : null,
+        resolve: null,
+        previousFocus: document.activeElement
+    };
+
+    title.textContent = options.title || 'Ввод данных';
+    submit.textContent = options.confirmLabel || 'Сохранить';
+    cancel.textContent = options.cancelLabel || 'Отмена';
+    cancel.hidden = !!options.hideCancel;
+    error.hidden = true;
+    error.textContent = '';
+
+    body.innerHTML = '';
+    body.classList.toggle('is-grid', options.layout === 'grid');
+
+    fields.forEach((field) => {
+        const wrapper = document.createElement('label');
+        wrapper.className = 'modal-field';
+        if (field.type === 'textarea' || field.width === 'full') wrapper.classList.add('is-wide');
+        wrapper.htmlFor = `modal-field-${field.name}`;
+
+        const label = document.createElement('span');
+        label.className = 'modal-field-label';
+        label.textContent = field.label || '';
+
+        let input;
+        if (field.type === 'textarea') {
+            input = document.createElement('textarea');
+            input.rows = field.rows || 3;
+        } else {
+            input = document.createElement('input');
+            input.type = 'text';
+        }
+
+        input.className = 'modal-input';
+        input.id = `modal-field-${field.name}`;
+        input.name = field.name;
+        input.value = field.value == null ? '' : String(field.value);
+        input.placeholder = field.placeholder || '';
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+
+        wrapper.appendChild(label);
+        wrapper.appendChild(input);
+        body.appendChild(wrapper);
+        field.input = input;
+    });
+
+    return new Promise((resolve) => {
+        modalState.resolve = resolve;
+        root.hidden = false;
+
+        const firstInput = body.querySelector('.modal-input');
+        if (firstInput) {
+            firstInput.focus();
+            if (firstInput.tagName === 'INPUT' && firstInput.select) firstInput.select();
+        }
+    });
+}
+
+function readModalValues(state) {
+    const values = {};
+    state.fields.forEach((field) => {
+        values[field.name] = field.input ? String(field.input.value).trim() : '';
+    });
+    return values;
+}
+
+function showModalError(message) {
+    const error = getModalElement('modal-error');
+    if (!error) return;
+    error.textContent = message || '';
+    error.hidden = !message;
+}
+
+function closeModal(result) {
+    const state = modalState;
+    if (!state) return;
+
+    modalState = null;
+
+    const root = getModalElement('app-modal');
+    if (root) root.hidden = true;
+
+    showModalError('');
+
+    // Возвращаем фокус туда, откуда окно открыли (кнопка, канва и т.п.)
+    if (state.previousFocus && typeof state.previousFocus.focus === 'function') {
+        try { state.previousFocus.focus(); } catch (err) { /* элемент мог исчезнуть */ }
+    }
+
+    if (state.resolve) state.resolve(result);
+}
+
+function submitModal() {
+    if (!modalState) return;
+
+    const values = readModalValues(modalState);
+
+    if (modalState.validate) {
+        const message = modalState.validate(values);
+        if (message) {
+            showModalError(message);
+            const firstInput = getModalElement('modal-body') ? getModalElement('modal-body').querySelector('.modal-input') : null;
+            if (firstInput) firstInput.focus();
+            return;
+        }
+    }
+
+    closeModal(values);
+}
+
+// Обработчики окна навешиваются один раз при старте приложения
+function setupModals() {
+    const form = getModalElement('modal-form');
+    if (form) {
+        form.addEventListener('submit', (event) => {
+            event.preventDefault();
+            submitModal();
+        });
+    }
+
+    const root = getModalElement('app-modal');
+    if (root) {
+        // Клик по затемнению — «Отмена», клик по карточке — нет
+        root.addEventListener('mousedown', (event) => {
+            if (event.target === root) closeModal(null);
+        });
+    }
+
+    document.querySelectorAll('#app-modal [data-modal-cancel]').forEach((button) => {
+        button.addEventListener('click', () => closeModal(null));
+    });
+
+    // Esc закрывает окно и не «проваливается» в сцену: capture-фаза срабатывает
+    // раньше onGlobalKeyDown на window
+    document.addEventListener('keydown', (event) => {
+        if (!isModalOpen()) return;
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            closeModal(null);
+        }
+    }, true);
+}
+
+// Окно ввода/редактирования текста выноски. Возвращает строку либо null.
+// «Отмена» не нужна: окно закрывают крестиком, кликом по затемнению или Esc.
+function openTextModal({ title = 'Текст выноски', value = '', placeholder = '', confirmLabel = 'Сохранить' } = {}) {
+    return openModal({
+        title,
+        confirmLabel,
+        hideCancel: true,
+        fields: [
+            {
+                name: 'text',
+                label: 'Текст выноски',
+                type: 'textarea',
+                rows: 2,
+                value,
+                placeholder
+            }
+        ],
+        validate: (values) => (values.text ? null : 'Введите текст выноски')
+    }).then((values) => (values ? values.text : null));
+}
+
 // ============== Чертёжные инструменты: размеры и выноски ==============
 // Размеры и выноски оформляются как в СПДС/ЕСКД: тонкая линия, засечки под
 // 45° на концах размера, текст над линией и горизонтальная полка у выноски.
@@ -1790,18 +2027,42 @@ const LABEL_HALO = 'rgba(248, 250, 252, 0.92)';
 const LABEL_HALO_WIDTH = 7;
 const LABEL_TEXT_COLOR = '#0f172a';
 
+function createLabelTexture(canvas) {
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.generateMipmaps = false;
+    return texture;
+}
+
+// Текстура подписи живёт ровно под текущий размер канвы: three.js с r152
+// выделяет текстуре неизменяемую память (texStorage2D), поэтому при смене
+// размера канвы аплоад пишет только пересекающуюся область — от прошлого,
+// более длинного текста оставался видимый «хвост». Смена размера — единственный
+// случай, когда текстуру создаём заново.
+function syncLabelTexture(label, pixelWidth, pixelHeight) {
+    if (label.texture && label.pixelWidth === pixelWidth && label.pixelHeight === pixelHeight) {
+        label.texture.needsUpdate = true;
+        return;
+    }
+
+    if (label.texture) label.texture.dispose();
+
+    label.texture = createLabelTexture(label.canvas);
+    label.pixelWidth = pixelWidth;
+    label.pixelHeight = pixelHeight;
+
+    const material = label.sprite.material;
+    material.map = label.texture;
+    material.needsUpdate = true;
+}
+
 function createTextLabel(text) {
     const canvas = document.createElement('canvas');
     canvas.width = LABEL_CANVAS_HEIGHT * LABEL_DPR;
     canvas.height = LABEL_CANVAS_HEIGHT * LABEL_DPR;
 
-    const texture = new THREE.CanvasTexture(canvas);
-    texture.minFilter = THREE.LinearFilter;
-    texture.magFilter = THREE.LinearFilter;
-    texture.generateMipmaps = false;
-
     const material = new THREE.SpriteMaterial({
-        map: texture,
         transparent: true,
         depthTest: false,
         depthWrite: false
@@ -1814,7 +2075,9 @@ function createTextLabel(text) {
         sprite,
         canvas,
         ctx: canvas.getContext('2d'),
-        texture,
+        texture: null,
+        pixelWidth: 0,      // размер канвы, под который создана текстура
+        pixelHeight: 0,
         text: null,     // текущий текст: перерисовываем только при изменении
         aspect: 1
     };
@@ -1823,13 +2086,16 @@ function createTextLabel(text) {
     return label;
 }
 
-// Перерисовывает канву подписи под новый текст (ширина канвы — по тексту)
-function setLabelText(label, text) {
+// Перерисовывает канву подписи под новый текст (ширина канвы — по тексту).
+// color — цвет букв: выбранная аннотация подсвечивается красным.
+function setLabelText(label, text, color) {
     if (!label) return;
 
     const value = String(text == null ? '' : text);
-    if (label.text === value) return;
+    const nextColor = color || label.color || LABEL_TEXT_COLOR;
+    if (label.text === value && label.color === nextColor) return;
     label.text = value;
+    label.color = nextColor;
 
     const ctx = label.ctx;
     ctx.font = LABEL_FONT;
@@ -1839,8 +2105,11 @@ function setLabelText(label, text) {
         LABEL_CANVAS_HEIGHT
     );
 
-    label.canvas.width = width * LABEL_DPR;
-    label.canvas.height = LABEL_CANVAS_HEIGHT * LABEL_DPR;
+    const pixelWidth = width * LABEL_DPR;
+    const pixelHeight = LABEL_CANVAS_HEIGHT * LABEL_DPR;
+
+    label.canvas.width = pixelWidth;
+    label.canvas.height = pixelHeight;
 
     // После смены размера канвы контекст сбрасывается — настраиваем заново
     ctx.setTransform(LABEL_DPR, 0, 0, LABEL_DPR, 0, 0);
@@ -1855,12 +2124,12 @@ function setLabelText(label, text) {
     ctx.strokeStyle = LABEL_HALO;
     ctx.strokeText(value, width / 2, LABEL_CANVAS_HEIGHT / 2 + 1);
 
-    ctx.fillStyle = LABEL_TEXT_COLOR;
+    ctx.fillStyle = nextColor;
     ctx.fillText(value, width / 2, LABEL_CANVAS_HEIGHT / 2 + 1);
 
     label.aspect = width / LABEL_CANVAS_HEIGHT;
     label.sprite.userData.aspect = label.aspect;
-    label.texture.needsUpdate = true;
+    syncLabelTexture(label, pixelWidth, pixelHeight);
 }
 
 // Экранные оси камеры в мировых координатах. Нужны, чтобы засечки размеров,
@@ -1894,7 +2163,6 @@ const _measureViewDir = new THREE.Vector3();
 const _measureUp = new THREE.Vector3();
 const _measureRight = new THREE.Vector3();
 const _measureNdc = new THREE.Vector3();
-const _measureShelfEnd = new THREE.Vector3();
 const _measurePlaneNormal = new THREE.Vector3();
 const _measurePlanePoint = new THREE.Vector3();
 const _measurePlane = new THREE.Plane();
@@ -2097,6 +2365,7 @@ function handleMeasureClick() {
 
 function addMeasurement(a, b, mesh) {
     const group = createDimensionObject(a, b, mesh);
+    group.userData.createdAt = performance.now();
     measureGroup.add(group);
     updateAnnotationVisibility();
     updateMeasureClearButton();
@@ -2112,6 +2381,8 @@ function createCalloutObject(anchor, shelf, text, mesh) {
         isCallout: true,
         a: anchor.clone(),
         b: shelf.clone(),
+        // Конец полки: нужен и для отрисовки, и для попадания кликом
+        shelfEnd: new THREE.Vector3(),
         mesh: mesh || null,
         text: String(text == null ? '' : text)
     };
@@ -2187,7 +2458,8 @@ function updateCalloutGeometry(group) {
     _measureNdc.copy(shelfPoint).project(camera);
     const dir = _measureNdc.x > 0.35 ? -1 : 1;
 
-    const shelfEnd = _measureShelfEnd
+    if (!data.shelfEnd) data.shelfEnd = new THREE.Vector3();
+    const shelfEnd = data.shelfEnd
         .copy(shelfPoint)
         .addScaledVector(right, shelfLength * dir);
 
@@ -2213,12 +2485,21 @@ function updateCalloutGeometry(group) {
 }
 
 function updateMeasureClearButton() {
-    const btn = document.getElementById('measure-clear');
-    if (!btn) return;
-
     const count = measureGroup.children.length + calloutGroup.children.length;
-    btn.disabled = count === 0;
-    btn.title = count > 0 ? 'Очистить размеры и выноски' : 'Размеров и выносок пока нет';
+
+    const btn = document.getElementById('measure-clear');
+    if (btn) {
+        btn.disabled = count === 0;
+        btn.title = count > 0 ? 'Очистить размеры и выноски' : 'Размеров и выносок пока нет';
+    }
+
+    const deleteBtn = document.getElementById('annotation-delete');
+    if (deleteBtn) {
+        deleteBtn.disabled = count === 0;
+        deleteBtn.title = selectedAnnotation
+            ? 'Удалить выбранную аннотацию (Delete)'
+            : 'Удалить последнюю аннотацию (Delete)';
+    }
 }
 
 // Точка полки: на поверхности модели (если попали) либо на плоскости чертежа,
@@ -2234,8 +2515,13 @@ function getCalloutShelfPoint(anchor, snap) {
     return raycaster.ray.intersectPlane(_measurePlane, point) ? point : null;
 }
 
-// Клик в режиме выноски: первый — точка привязки, второй — полка и текст
-function handleCalloutClick() {
+// Клик в режиме выноски: первый — точка привязки, второй — полка, затем
+// модальное окно с текстом (вместо браузерного prompt).
+async function handleCalloutClick() {
+    // Пока открыто окно ввода, повторные клики игнорируем
+    if (calloutState.awaitingText) return;
+
+    const model = currentModel;
     const hit = findVisibleHit();
     const snap = hit ? resolveSnapPoint(hit) : null;
 
@@ -2261,22 +2547,31 @@ function handleCalloutClick() {
     const shelf = getCalloutShelfPoint(calloutState.anchor, snap);
     if (!shelf) return;
 
-    const answer = window.prompt('Текст выноски', '');
-    const value = (answer == null ? '' : String(answer)).trim();
-    if (!value) {
-        // Пустой текст — остаёмся в режиме выбора полки
-        showNotification('Текст выноски не введён', 'info');
+    calloutState.awaitingText = true;
+    const text = await openTextModal({
+        title: 'Новая выноска',
+        placeholder: 'Например: Плита перекрытия ПК-1'
+    });
+    calloutState.awaitingText = false;
+
+    // Модель успели перезагрузить, пока было открыто окно
+    if (currentModel !== model) return;
+
+    // «Отмена» — создание выноски отменяется (превью убираем)
+    if (!text) {
+        cancelPendingCallout();
         return;
     }
 
     const anchor = calloutState.anchor.clone();
     const ownerMesh = calloutState.anchorMesh;
     cancelPendingCallout();
-    addCallout(anchor, shelf, value, ownerMesh);
+    addCallout(anchor, shelf, text, ownerMesh);
 }
 
 function addCallout(anchor, shelf, text, mesh) {
     const group = createCalloutObject(anchor, shelf, text, mesh);
+    group.userData.createdAt = performance.now();
     calloutGroup.add(group);
     updateAnnotationVisibility();
     updateMeasureClearButton();
@@ -2305,6 +2600,9 @@ function updateAnnotationVisibility() {
 // Очистка всех размеров и выносок. showToast = false — при загрузке модели
 function clearMeasurements(showToast = true) {
     const removed = measureGroup.children.length + calloutGroup.children.length;
+
+    // Подсветку снимаем до dispose, иначе останется ссылка на удалённый объект
+    selectedAnnotation = null;
 
     cancelPendingMeasurement();
     cancelPendingCallout();
@@ -2342,6 +2640,224 @@ function updateAnnotationLayout() {
     calloutGroup.children.forEach((child) => {
         if (child.userData && child.userData.isCallout) updateCalloutGeometry(child);
     });
+}
+
+// ==================== Выбор, правка и удаление аннотаций ====================
+// Попадание по тонким линиям считаем в пикселях экрана: так порог одинаков
+// для любого масштаба модели и не зависит от положения камеры.
+
+const CALLOUT_DOT_PICK_RADIUS = 5;
+const _pickProjected = new THREE.Vector3();
+
+function projectWorldToScreen(point, width, height) {
+    _pickProjected.copy(point).project(camera);
+    return {
+        x: (_pickProjected.x * 0.5 + 0.5) * width,
+        y: (-_pickProjected.y * 0.5 + 0.5) * height,
+        depth: _pickProjected.z
+    };
+}
+
+function distanceToSegment2D(px, py, ax, ay, bx, by) {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lengthSq = dx * dx + dy * dy;
+    let t = lengthSq > 0 ? ((px - ax) * dx + (py - ay) * dy) / lengthSq : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
+}
+
+// 0 — клик внутри рамки подписи, Infinity — мимо
+function getLabelHitDistance(label, px, py, width, height) {
+    if (!label || !label.sprite || !label.sprite.visible || !label.text) return Infinity;
+
+    const position = projectWorldToScreen(label.sprite.position, width, height);
+    if (position.depth > 1) return Infinity;
+
+    const labelHeight = MEASURE_LABEL_SCALE * height;
+    const labelWidth = labelHeight * (label.aspect || 1);
+
+    if (Math.abs(px - position.x) <= labelWidth / 2 && Math.abs(py - position.y) <= labelHeight / 2) {
+        return 0;
+    }
+    return Infinity;
+}
+
+// Ближайшая готовая аннотация под курсором; null — клик мимо
+function pickAnnotation(event) {
+    if (!renderer || !camera || !currentModel || !event) return null;
+
+    const rect = renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+
+    const px = event.clientX - rect.left;
+    const py = event.clientY - rect.top;
+    const width = rect.width;
+    const height = rect.height;
+
+    let best = null;
+    let bestDistance = Infinity;
+
+    const consider = (child, distance) => {
+        if (!isFinite(distance) || distance > ANNOTATION_PICK_PIXELS) return;
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            best = child;
+        }
+    };
+
+    [measureGroup, calloutGroup].forEach((group) => {
+        group.children.forEach((child) => {
+            const data = child.userData || {};
+            if (data.preview || !child.visible) return;
+
+            let distance = Infinity;
+
+            if (data.isDimension && data.a && data.b) {
+                const a = projectWorldToScreen(data.a, width, height);
+                const b = projectWorldToScreen(data.b, width, height);
+                if (a.depth > 1 || b.depth > 1) return;
+
+                distance = Math.min(
+                    distanceToSegment2D(px, py, a.x, a.y, b.x, b.y),
+                    getLabelHitDistance(data.label, px, py, width, height)
+                );
+            } else if (data.isCallout && data.a && data.b) {
+                const a = projectWorldToScreen(data.a, width, height);
+                const b = projectWorldToScreen(data.b, width, height);
+                if (a.depth > 1 || b.depth > 1) return;
+
+                distance = distanceToSegment2D(px, py, a.x, a.y, b.x, b.y);
+
+                if (data.shelfEnd) {
+                    const end = projectWorldToScreen(data.shelfEnd, width, height);
+                    if (end.depth <= 1) {
+                        distance = Math.min(distance, distanceToSegment2D(px, py, b.x, b.y, end.x, end.y));
+                    }
+                }
+
+                // Точка привязки — удобная «ручка» выноски
+                const dotDistance = Math.hypot(px - a.x, py - a.y);
+                distance = Math.min(distance, Math.max(0, dotDistance - CALLOUT_DOT_PICK_RADIUS));
+                distance = Math.min(distance, getLabelHitDistance(data.label, px, py, width, height));
+            } else {
+                return;
+            }
+
+            consider(child, distance);
+        });
+    });
+
+    return best;
+}
+
+// Линии и точка выноски — красные, текст — тёмно-красный
+function applyAnnotationHighlight(group, active) {
+    if (!group) return;
+
+    group.traverse((obj) => {
+        const material = obj.material;
+        if (!material || !material.color) return;
+        if (obj.isLine || obj.isLineSegments || obj.isPoints) {
+            material.color.set(active ? ANNOTATION_SELECT_COLOR : MEASURE_COLOR);
+        }
+    });
+
+    const label = group.userData && group.userData.label;
+    if (label) setLabelText(label, label.text, active ? ANNOTATION_SELECT_TEXT : LABEL_TEXT_COLOR);
+}
+
+function selectAnnotation(group) {
+    if (!group) return;
+
+    if (selectedAnnotation === group) {
+        updateMeasureClearButton();
+        return;
+    }
+
+    clearAnnotationSelection();
+    selectedAnnotation = group;
+    applyAnnotationHighlight(group, true);
+    updateMeasureClearButton();
+}
+
+function clearAnnotationSelection() {
+    if (!selectedAnnotation) return;
+    applyAnnotationHighlight(selectedAnnotation, false);
+    selectedAnnotation = null;
+    updateMeasureClearButton();
+}
+
+// Удаление с корректной очисткой памяти: геометрии, материалы и текстуры
+function removeAnnotation(group) {
+    const parent = group && group.parent;
+    if (!parent) return false;
+
+    if (selectedAnnotation === group) selectedAnnotation = null;
+
+    parent.remove(group);
+    disposeObject3D(group);
+    updateMeasureClearButton();
+    return true;
+}
+
+// Delete/Backspace и кнопка «Удалить»: сначала выбранная аннотация,
+// если ничего не выбрано — последняя созданная.
+function deleteSelectedAnnotation() {
+    const target = selectedAnnotation || getLastCreatedAnnotation();
+    if (!target) {
+        showNotification('Нет размеров и выносок для удаления', 'info');
+        return false;
+    }
+
+    const isCallout = !!(target.userData && target.userData.isCallout);
+    removeAnnotation(target);
+    showNotification(isCallout ? 'Выноска удалена' : 'Размер удалён', 'info');
+    return true;
+}
+
+function getLastCreatedAnnotation() {
+    const all = measureGroup.children
+        .concat(calloutGroup.children)
+        .filter((child) => child.userData && !child.userData.preview);
+
+    if (!all.length) return null;
+
+    return all.reduce((latest, child) => {
+        const time = child.userData.createdAt || 0;
+        return time >= (latest.userData.createdAt || 0) ? child : latest;
+    });
+}
+
+// Двойной клик по выноске — правка её текста в том же модальном окне
+async function editCalloutText(group) {
+    if (!group || !group.userData || !group.userData.isCallout) return;
+    if (group.userData.preview) return;
+
+    const text = await openTextModal({
+        title: 'Редактирование выноски',
+        value: group.userData.text || ''
+    });
+    if (!text) return;
+
+    group.userData.text = text;
+    setLabelText(group.userData.label, text);
+    updateCalloutGeometry(group);
+    showNotification('Текст выноски обновлён', 'success');
+}
+
+function onCanvasDoubleClick(event) {
+    if (!currentModel) return;
+    // Двойной клик в режимах инструментов — это два клика инструмента
+    if (measureState.active || calloutState.active) return;
+    if (isModalOpen()) return;
+
+    const annotation = pickAnnotation(event);
+    if (!annotation || !annotation.userData || !annotation.userData.isCallout) return;
+
+    event.preventDefault();
+    selectAnnotation(annotation);
+    editCalloutText(annotation);
 }
 
 // ==================== Плоскость сечения (Clipping Plane) ====================
@@ -2658,30 +3174,213 @@ function renderFrame() {
     if (!sectionState.enabled || !sectionCapMesh || !sectionCapMesh.visible) return;
 
     // Проходы записи трафарета. overrideMaterial применился бы и к линейке,
-    // поэтому вспомогательные группы прячем, а затем возвращаем как было.
+    // поэтому вспомогательные группы (и рёбра чертёжного стиля) прячем,
+    // а затем возвращаем как было.
+    //
+    // Фон сцены, заданный цветом, three.js рисует с принудительной очисткой
+    // буфера в каждом render() — а проходов у среза четыре, и второй съедал бы
+    // уже нарисованный кадр. Фон к этому моменту готов, поэтому на время
+    // проходов снимаем его и возвращаем в finally.
+    const prevBackground = scene.background;
     const measureVisible = measureGroup.visible;
     const calloutVisible = calloutGroup.visible;
     const snapVisible = snapIndicatorGroup.visible;
+    const edgesVisible = exportEdgeGroup.visible;
     const prevOverride = scene.overrideMaterial;
 
+    scene.background = null;
     measureGroup.visible = false;
     calloutGroup.visible = false;
     snapIndicatorGroup.visible = false;
+    exportEdgeGroup.visible = false;
 
-    // Задние грани +1, передние −1 → внутри «тела» модели трафарет != 0
-    scene.overrideMaterial = sectionStencilBackMaterial;
-    renderer.render(scene, camera);
+    try {
+        // Задние грани +1, передние −1 → внутри «тела» модели трафарет != 0
+        scene.overrideMaterial = sectionStencilBackMaterial;
+        renderer.render(scene, camera);
 
-    scene.overrideMaterial = sectionStencilFrontMaterial;
-    renderer.render(scene, camera);
-
-    scene.overrideMaterial = prevOverride || null;
-    measureGroup.visible = measureVisible;
-    calloutGroup.visible = calloutVisible;
-    snapIndicatorGroup.visible = snapVisible;
+        scene.overrideMaterial = sectionStencilFrontMaterial;
+        renderer.render(scene, camera);
+    } finally {
+        scene.background = prevBackground;
+        scene.overrideMaterial = prevOverride || null;
+        measureGroup.visible = measureVisible;
+        calloutGroup.visible = calloutVisible;
+        snapIndicatorGroup.visible = snapVisible;
+        exportEdgeGroup.visible = edgesVisible;
+    }
 
     // Заливка: рисуется только там, где трафарет != 0
     renderer.render(sectionCapScene, camera);
+}
+
+// ==================== Стиль «Чертёж» для PDF (Hidden Line) ====================
+// Перед снимком кадра модель временно становится белой, а поверх мешей
+// рисуются чёрные рёбра (EdgesGeometry). После снимка всё возвращается как
+// было — вьювер продолжает работать в обычном цветном режиме.
+
+const EXPORT_EDGE_ANGLE = 30;                  // порог «жёстких» рёбер, градусы
+const EXPORT_EDGE_MAX_TRIANGLES = 150000;      // на одну геометрию — защита от зависаний
+const EXPORT_EDGE_MAX_SEGMENTS = 1200000;      // общий бюджет сегментов за экспорт
+
+function getGeometryTriangleCount(geometry) {
+    if (!geometry) return 0;
+    if (geometry.index) return geometry.index.count / 3;
+    const position = geometry.attributes ? geometry.attributes.position : null;
+    return position ? position.count / 3 : 0;
+}
+
+function createExportEdgeMaterial() {
+    return new THREE.LineBasicMaterial({
+        color: 0x000000,
+        depthWrite: false,
+        toneMapped: false,
+        // Плоскость сечения должна резать и рёбра, как и саму модель
+        clippingPlanes: sectionState.enabled ? [sectionPlaneWorld] : null
+    });
+}
+
+// Возвращает снимок исходного состояния для restoreDrawingStyle().
+function applyDrawingStyle() {
+    if (!currentModel) return null;
+
+    const state = { materials: [], edges: [], edgeMaterial: null, capColor: null };
+    const seen = new Set();
+
+    currentModel.updateMatrixWorld(true);
+
+    // 1. Белая заливка: убираем текстуры, эмиссию и прозрачность
+    currentModel.traverse((obj) => {
+        if (!obj.isMesh || !obj.visible) return;
+
+        const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+        materials.forEach((material) => {
+            if (!material || seen.has(material)) return;
+            seen.add(material);
+
+            state.materials.push({
+                material,
+                color: material.color && material.color.isColor ? material.color.clone() : null,
+                emissive: material.emissive && material.emissive.isColor ? material.emissive.clone() : null,
+                map: material.map || null,
+                emissiveMap: material.emissiveMap || null,
+                transparent: material.transparent,
+                opacity: material.opacity,
+                alphaTest: material.alphaTest,
+                polygonOffset: material.polygonOffset,
+                polygonOffsetFactor: material.polygonOffsetFactor,
+                polygonOffsetUnits: material.polygonOffsetUnits
+            });
+
+            if (material.color && material.color.isColor) material.color.set(0xffffff);
+            if (material.emissive && material.emissive.isColor) material.emissive.set(0x000000);
+            material.map = null;
+            material.emissiveMap = null;
+            material.transparent = false;
+            material.opacity = 1;
+            material.alphaTest = 0;
+            // Грани чуть «отодвигаем», чтобы рёбра не мерцали с заливкой
+            material.polygonOffset = true;
+            material.polygonOffsetFactor = 1;
+            material.polygonOffsetUnits = 1;
+            material.needsUpdate = true;
+        });
+    });
+
+    // Заливка среза в чертеже тоже белая (иначе на листе оранжевое пятно)
+    if (sectionCapMaterial && sectionCapMaterial.color) {
+        state.capColor = sectionCapMaterial.color.clone();
+        sectionCapMaterial.color.set(0xffffff);
+    }
+
+    // 2. Чёрные рёбра поверх белых граней
+    buildExportEdges(state);
+    return state;
+}
+
+// Рёбра строятся по уникальным геометриям и переиспользуются между мешами.
+// InstancedMesh пропускаем: у инстансов разные матрицы, общий EdgesGeometry
+// без учёта инстансов дал бы неверные линии (заливка остаётся белой).
+function buildExportEdges(state) {
+    const edgeMaterial = createExportEdgeMaterial();
+    state.edgeMaterial = edgeMaterial;
+
+    const cache = new Map();
+    let segmentsBudget = EXPORT_EDGE_MAX_SEGMENTS;
+
+    currentModel.traverse((obj) => {
+        if (!obj.isMesh || obj.isInstancedMesh || !obj.visible || !obj.geometry) return;
+        if (segmentsBudget <= 0) return;
+
+        const geometry = obj.geometry;
+        let edgeGeometry = cache.get(geometry.uuid);
+
+        if (edgeGeometry === undefined) {
+            if (getGeometryTriangleCount(geometry) > EXPORT_EDGE_MAX_TRIANGLES) {
+                edgeGeometry = null;
+            } else {
+                try {
+                    edgeGeometry = new THREE.EdgesGeometry(geometry, EXPORT_EDGE_ANGLE);
+                } catch (err) {
+                    console.warn('[Export] Не удалось построить рёбра геометрии', err);
+                    edgeGeometry = null;
+                }
+            }
+            cache.set(geometry.uuid, edgeGeometry);
+        }
+        if (!edgeGeometry) return;
+
+        const position = edgeGeometry.attributes ? edgeGeometry.attributes.position : null;
+        const segments = position ? position.count / 2 : 0;
+        if (segments > segmentsBudget) return;
+        segmentsBudget -= segments;
+
+        const edges = new THREE.LineSegments(edgeGeometry, edgeMaterial);
+        // Рёбра живут в отдельной группе, поэтому берём мировую матрицу меша
+        edges.matrixAutoUpdate = false;
+        edges.matrix.copy(obj.matrixWorld);
+        edges.matrixWorldNeedsUpdate = true;
+        edges.renderOrder = 1;
+        edges.frustumCulled = false;
+        state.edges.push(edges);
+        exportEdgeGroup.add(edges);
+    });
+
+    exportEdgeGroup.visible = true;
+}
+
+function restoreDrawingStyle(state) {
+    if (!state) return;
+
+    state.materials.forEach((snapshot) => {
+        const material = snapshot.material;
+        if (snapshot.color) material.color.copy(snapshot.color);
+        if (snapshot.emissive) material.emissive.copy(snapshot.emissive);
+        material.map = snapshot.map;
+        material.emissiveMap = snapshot.emissiveMap;
+        material.transparent = snapshot.transparent;
+        material.opacity = snapshot.opacity;
+        material.alphaTest = snapshot.alphaTest;
+        material.polygonOffset = snapshot.polygonOffset;
+        material.polygonOffsetFactor = snapshot.polygonOffsetFactor;
+        material.polygonOffsetUnits = snapshot.polygonOffsetUnits;
+        material.needsUpdate = true;
+    });
+
+    if (state.capColor && sectionCapMaterial) sectionCapMaterial.color.copy(state.capColor);
+
+    // Геометрии рёбер общие для мешей с одинаковой геометрией — удаляем один раз
+    const disposed = new Set();
+    state.edges.forEach((edges) => {
+        exportEdgeGroup.remove(edges);
+        if (edges.geometry && !disposed.has(edges.geometry)) {
+            disposed.add(edges.geometry);
+            edges.geometry.dispose();
+        }
+    });
+
+    if (state.edgeMaterial) state.edgeMaterial.dispose();
+    exportEdgeGroup.visible = false;
 }
 
 // ==================== Экспорт чертежа в PDF ====================
@@ -2697,13 +3396,77 @@ const SHEET_DPI = 150;                                  // разрешение 
 const SHEET_FONT = "'Roboto', 'Segoe UI', Arial, sans-serif";
 const SHEET_GAP_MM = 3;                                 // зазор лист ↔ вид
 
-// Графы основной надписи, которые нельзя вычислить автоматически
-const DRAWING_INFO = {
+// Графы основной надписи. Значения по умолчанию подставляются в окно штампа,
+// правки запоминаются в localStorage и используются в следующих экспортах.
+const DRAWING_INFO_DEFAULT = {
+    code: '',            // обозначение документа; пусто → имя файла модели
+    name: '',            // наименование; пусто → имя файла модели
+    developed: '',       // Разраб.
+    checked: '',         // Пров.
+    org: 'ТИМ-ДПК',      // организация
     scale: 'б/м',        // у 3D-вида масштаба нет
     sheet: '1',          // лист
-    sheets: '1',         // листов
-    org: 'ТИМ-ДПК'       // организация
+    sheets: '1'          // листов
 };
+
+const DRAWING_INFO_STORAGE_KEY = 'clt-calc:drawing-info';
+
+function loadDrawingInfo() {
+    const info = { ...DRAWING_INFO_DEFAULT };
+    try {
+        const raw = window.localStorage.getItem(DRAWING_INFO_STORAGE_KEY);
+        if (raw) {
+            const saved = JSON.parse(raw);
+            Object.keys(DRAWING_INFO_DEFAULT).forEach((key) => {
+                if (saved && typeof saved[key] === 'string') info[key] = saved[key];
+            });
+        }
+    } catch (err) {
+        console.warn('[Export] Не удалось прочитать штамп из localStorage', err);
+    }
+    return info;
+}
+
+function saveDrawingInfo(info) {
+    try {
+        window.localStorage.setItem(DRAWING_INFO_STORAGE_KEY, JSON.stringify(info));
+    } catch (err) {
+        console.warn('[Export] Не удалось сохранить штамп в localStorage', err);
+    }
+}
+
+// Подстановки по умолчанию: имя модели — самый ожидаемый вариант для
+// наименования и обозначения, если пользователь ещё ничего не вводил.
+function getDrawingInfoDefaults() {
+    const info = loadDrawingInfo();
+    const projectName = currentFileName ? currentFileName.replace(/\.[^.]+$/, '') : '';
+    return {
+        ...info,
+        code: info.code || projectName,
+        name: info.name || projectName
+    };
+}
+
+// Окно штампа перед экспортом. Возвращает заполненные графы либо null.
+function openDrawingInfoModal() {
+    const defaults = getDrawingInfoDefaults();
+    return openModal({
+        title: 'Данные для штампа',
+        confirmLabel: 'Экспортировать',
+        layout: 'grid',
+        fields: [
+            { name: 'name', label: 'Наименование', value: defaults.name, placeholder: 'Например: Каркас здания, ось 3', width: 'full' },
+            { name: 'code', label: 'Обозначение', value: defaults.code, placeholder: 'Шифр документа' },
+            { name: 'org', label: 'Организация', value: defaults.org, placeholder: 'Название организации' },
+            { name: 'developed', label: 'Разраб.', value: defaults.developed, placeholder: 'Фамилия' },
+            { name: 'checked', label: 'Пров.', value: defaults.checked, placeholder: 'Фамилия' },
+            { name: 'scale', label: 'Масштаб', value: defaults.scale, placeholder: 'б/м' },
+            { name: 'sheet', label: 'Лист', value: defaults.sheet, placeholder: '1' },
+            { name: 'sheets', label: 'Листов', value: defaults.sheets, placeholder: '1' }
+        ],
+        validate: (values) => (values.name ? null : 'Укажите наименование — оно идёт в основную надпись')
+    });
+}
 
 function mmToPx(mm) {
     return (mm * SHEET_DPI) / 25.4;
@@ -2769,6 +3532,37 @@ function wrapSheetText(ctx, text, maxWidth, sizeMm) {
     return lines.length ? lines : [''];
 }
 
+// Текст в графе фиксированной ширины: если не влезает — плавно уменьшаем
+// кегль, а в крайнем случае обрезаем с многоточием (длинные фамилии/организации)
+function drawFittedText(ctx, text, x, y, maxWidthMm, sizeMm, options = {}) {
+    const px = mmToPx(1);
+    const maxWidth = maxWidthMm * px;
+    const weight = options.weight || 400;
+    const value = String(text == null ? '' : text);
+
+    ctx.save();
+    ctx.fillStyle = options.color || '#000000';
+    ctx.textAlign = options.align || 'left';
+    ctx.textBaseline = options.baseline || 'middle';
+
+    let size = sizeMm * px;
+    ctx.font = `${weight} ${size}px ${SHEET_FONT}`;
+
+    while (size > 4 && ctx.measureText(value).width > maxWidth) {
+        size -= 0.2;
+        ctx.font = `${weight} ${size}px ${SHEET_FONT}`;
+    }
+
+    let fitted = value;
+    while (fitted.length > 1 && ctx.measureText(`${fitted}…`).width > maxWidth) {
+        fitted = fitted.slice(0, -1);
+    }
+    if (fitted !== value) fitted += '…';
+
+    ctx.fillText(fitted, x, y);
+    ctx.restore();
+}
+
 // Основная надпись по ГОСТ 2.104, форма 1 (185 × 55 мм), правый нижний угол:
 // таблица изменений и блок подписей слева, наименование / масштаб / лист /
 // организация справа.
@@ -2817,19 +3611,34 @@ function drawTitleBlock(ctx, info) {
     ];
     changeColumns.forEach((cell) => drawSheetText(ctx, cell.text, X(cell.x), Y(2.5), 2.5));
 
-    // Блок подписей
-    ['Разраб.', 'Пров.', 'Т.контр.', 'Н.контр.', 'Утв.'].forEach((title, index) => {
-        drawSheetText(ctx, title, X(8.5), Y(32.5 + index * 5), 2.5);
+    // Блок подписей: слева — графа, справа — фамилия (если заполнена)
+    const signRows = [
+        { title: 'Разраб.', value: info.developed },
+        { title: 'Пров.', value: info.checked },
+        { title: 'Т.контр.', value: '' },
+        { title: 'Н.контр.', value: '' },
+        { title: 'Утв.', value: '' }
+    ];
+    signRows.forEach((row, index) => {
+        const y = 32.5 + index * 5;
+        drawSheetText(ctx, row.title, X(8.5), Y(y), 2.5);
+        if (row.value) {
+            // Фамилия — в графе 17…40 мм: центр 28.5, иначе текст наезжает
+            // на подпись графы (было 18 — имя шло поверх «Разраб.»)
+            drawFittedText(ctx, row.value, X(28.5), Y(y), 20, 2.6);
+        }
     });
 
     // Обозначение документа
-    drawSheetText(ctx, info.code, X(125), Y(3), 3, { weight: 600 });
+    drawFittedText(ctx, info.code, X(125), Y(3), 114, 3, { weight: 600, align: 'center' });
 
-    // Наименование проекта (перенос по словам, до трёх строк)
-    const nameLines = wrapSheetText(ctx, info.project, (TITLE_BLOCK_MM.width - 65 - 10) * px, 4.5).slice(0, 3);
+    // Наименование проекта (перенос по словам, до трёх строк). Каждую строку
+    // дополнительно подгоняем по ширине графы — очень длинные слова не вылезут
+    const nameMaxWidthMm = TITLE_BLOCK_MM.width - 65 - 10;
+    const nameLines = wrapSheetText(ctx, info.project, nameMaxWidthMm * px, 4.5).slice(0, 3);
     nameLines.forEach((textLine, index) => {
         const offset = (index - (nameLines.length - 1) / 2) * 6;
-        drawSheetText(ctx, textLine, X(125), Y(15.5 + offset), 4.5, { weight: 600 });
+        drawFittedText(ctx, textLine, X(125), Y(15.5 + offset), nameMaxWidthMm, 4.5, { weight: 600, align: 'center' });
     });
 
     // Масштаб / Лист / Листов
@@ -2840,11 +3649,11 @@ function drawTitleBlock(ctx, info) {
     ];
     cells.forEach((cell) => {
         drawSheetText(ctx, cell.title, X(cell.x1 + 2), Y(28.5), 2.5, { align: 'left' });
-        drawSheetText(ctx, cell.value, X((cell.x1 + cell.x2) / 2), Y(34), 4, { weight: 600 });
+        drawFittedText(ctx, cell.value, X((cell.x1 + cell.x2) / 2), Y(34), cell.x2 - cell.x1 - 4, 4, { weight: 600, align: 'center' });
     });
 
     // Организация
-    drawSheetText(ctx, info.org, X(125), Y(47.5), 5, { weight: 600 });
+    drawFittedText(ctx, info.org, X(125), Y(47.5), 114, 5, { weight: 600, align: 'center' });
 
     ctx.restore();
 }
@@ -2881,6 +3690,7 @@ function getViewRectOnSheet() {
 
 // Кадр сцены в data URL. WebGL-буфер читаем синхронно сразу после render:
 // при следующей компоновке кадра он очищается, поэтому откладывать нельзя.
+// Снимок делается в чертёжном стиле «Hidden Line»: белая модель + чёрные рёбра.
 function captureSceneImage() {
     if (!renderer || !camera) return null;
 
@@ -2888,13 +3698,28 @@ function captureSceneImage() {
     hideSnapIndicator();
     // Размеры и подписи к этому моменту уже стоят «по камере»
     updateAnnotationLayout();
-    renderFrame();
+
+    let drawingStyle = null;
+
+    // Канвас вьюпорта прозрачный, поэтому белый лист под видом задаём цветом
+    // очистки рендерера. scene.background для этого не годится: цветной фон
+    // заставляет three.js очищать буфер на каждом проходе renderFrame(), и кадр
+    // с включённым сечением выходил пустым белым листом без модели и рёбер.
+    const prevClearColor = renderer.getClearColor(new THREE.Color());
+    const prevClearAlpha = renderer.getClearAlpha();
 
     try {
+        drawingStyle = applyDrawingStyle();
+        renderer.setClearColor(0xffffff, 1);
+        renderFrame();
         return renderer.domElement.toDataURL('image/png');
     } catch (err) {
         console.error('[Export] Не удалось прочитать кадр сцены', err);
         return null;
+    } finally {
+        renderer.setClearColor(prevClearColor, prevClearAlpha);
+        restoreDrawingStyle(drawingStyle);
+        renderFrame();
     }
 }
 
@@ -2962,40 +3787,50 @@ async function exportPdf() {
         return;
     }
 
+    // Второй экспорт поверх открытого окна не запускаем
+    if (isModalOpen()) return;
+
     const button = document.getElementById('export-pdf');
     if (button) button.disabled = true;
 
     try {
-        // 1. Кадр 3D-вида: размеры и выноски — часть сцены
+        // 1. Штамп: графы основной надписи заполняет пользователь,
+        // введённые значения запоминаются для следующих экспортов
+        const info = await openDrawingInfoModal();
+        if (!info) return;      // окно закрыли — лист не формируем
+
+        saveDrawingInfo(info);
+
+        // 2. Кадр 3D-вида в стиле «Hidden Line»: белая модель, чёрные рёбра,
+        // размеры и выноски — часть сцены
         const sceneImage = captureSceneImage();
         if (!sceneImage) throw new Error('не удалось получить кадр сцены');
 
-        // 2. Библиотеки (CDN или локальная копия из libs/)
+        // 3. Библиотеки (CDN или локальная копия из libs/)
         await ensureExportLibraries();
 
-        // 3. Лист: рамка по ГОСТ 2.301 + основная надпись по ГОСТ 2.104
-        const projectName = currentFileName
-            ? currentFileName.replace(/\.[^.]+$/, '')
-            : 'Наименование проекта';
         // Имя файла не должно ломать путь сохранения (Windows: \ / : * ? " < > |)
-        const safeName = projectName.replace(/[\\/:*?"<>|]+/g, '-');
+        const safeName = info.name.replace(/[\\/:*?"<>|]+/g, '-').trim() || 'chertezh';
 
+        // 4. Лист: рамка по ГОСТ 2.301 + основная надпись по ГОСТ 2.104
         const sheet = createSheetCanvas();
         drawSheetFrame(sheet.ctx);
         drawTitleBlock(sheet.ctx, {
-            project: projectName,
-            code: projectName,
-            scale: DRAWING_INFO.scale,
-            sheet: DRAWING_INFO.sheet,
-            sheets: DRAWING_INFO.sheets,
-            org: DRAWING_INFO.org
+            project: info.name,
+            code: info.code || info.name,
+            scale: info.scale,
+            sheet: info.sheet,
+            sheets: info.sheets,
+            org: info.org,
+            developed: info.developed,
+            checked: info.checked
         });
 
-        // 4. Композит «3D-вид + рамка/штамп» на одном canvas
+        // 5. Композит «3D-вид + рамка/штамп» на одном canvas
         const viewRect = getViewRectOnSheet();
         const sheetCanvas = await composeSheetCanvas(sheet, sceneImage, viewRect);
 
-        // 5. PDF A4, альбомная ориентация: лист занимает всю страницу
+        // 6. PDF A4, альбомная ориентация: лист занимает всю страницу
         const pdf = new window.jspdf.jsPDF({
             orientation: 'landscape',
             unit: 'mm',
@@ -3003,7 +3838,7 @@ async function exportPdf() {
             compress: true
         });
         pdf.addImage(sheetCanvas.toDataURL('image/jpeg', 0.92), 'JPEG', 0, 0, SHEET_MM.width, SHEET_MM.height);
-        pdf.save(`${safeName || 'chertezh'}.pdf`);
+        pdf.save(`${safeName}.pdf`);
 
         showNotification('Чертёж сохранён в PDF', 'success');
     } catch (err) {
@@ -3034,6 +3869,8 @@ async function bootstrap() {
     setupFileInput();
     setupTreeSearch();
     setupModelColorSelect();
+    // Обработчики универсального модального окна (ввод текста, штамп)
+    setupModals();
     // Синхронизируем виджеты камеры с фактическим состоянием
     syncViewSelect();
     updateProjectionButton();
@@ -3060,12 +3897,25 @@ async function bootstrap() {
 
 // Esc: отменяет незавершённое измерение, затем выключает режим линейки,
 // а вне режима измерений — снимает выделение с элемента.
-// В полях ввода Esc не перехватываем — у них своя логика (сброс поиска).
+// Delete/Backspace удаляет выбранную (или последнюю созданную) аннотацию.
+// В полях ввода клавиши не перехватываем — у них своя логика (сброс поиска).
 function onGlobalKeyDown(event) {
-    if (event.key !== 'Escape') return;
+    // Пока открыто модальное окно, сцена на клавиши не реагирует
+    if (isModalOpen()) return;
 
-    const tag = event.target && event.target.tagName;
-    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    const target = event.target;
+    const tag = target && target.tagName;
+    const isEditable = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA'
+        || (target && target.isContentEditable);
+    if (isEditable) return;
+
+    if (event.key === 'Delete' || event.key === 'Backspace') {
+        // preventDefault нужен, чтобы Backspace не увёл браузер на прошлую страницу
+        if (deleteSelectedAnnotation()) event.preventDefault();
+        return;
+    }
+
+    if (event.key !== 'Escape') return;
 
     if (measureState.pendingPoint) {
         cancelPendingMeasurement();
@@ -3074,6 +3924,13 @@ function onGlobalKeyDown(event) {
 
     if (calloutState.anchor) {
         cancelPendingCallout();
+        return;
+    }
+
+    // Подсветка аннотации — отдельный «слой» выбора: Esc снимает только её,
+    // оставляя активным инструмент измерения/выноски.
+    if (selectedAnnotation) {
+        clearAnnotationSelection();
         return;
     }
 
@@ -3107,4 +3964,7 @@ window.setSectionAxis = setSectionAxis;
 window.setSectionPosition = setSectionPosition;
 // Нужна для onclick="clearSelection()" в верхней панели (кнопка «Снять выделение»)
 window.clearSelection = clearSelection;
+// Кнопка «Удалить» рядом с «Очистить» в панели чертёжных инструментов
+window.deleteSelectedAnnotation = deleteSelectedAnnotation;
+
 bootstrap().catch(err => console.error('[Bootstrap fatal]', err));
