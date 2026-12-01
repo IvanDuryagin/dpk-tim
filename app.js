@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+// Векторный рендер той же сцены для экспорта листа в SVG (см. captureSceneSvg)
+import { SVGRenderer } from 'three/addons/renderers/SVGRenderer.js';
 
 window.__ifcAppReady = true;
 
@@ -3723,6 +3725,76 @@ function captureSceneImage() {
     }
 }
 
+// Векторный рендерер сцены: создаётся один раз и переиспользуется между
+// экспортами (как и WebGL-рендерер, он держит пул SVG-узлов)
+let sheetSvgRenderer = null;
+
+// Векторный кадр сцены для экспорта в SVG. SVGRenderer проецирует ту же сцену
+// и ту же камеру, что WebGL, поэтому композиция кадра совпадает с PDF-версией,
+// но остаётся редактируемой в любом векторном редакторе.
+// Возвращает внутреннюю разметку кадра (без корневого <svg> листа).
+function captureSceneSvg() {
+    if (!renderer || !camera || !scene) return null;
+
+    // Размер берём у WebGL-канвы: пропорции кадра должны совпасть с PDF-листом
+    const width = renderer.domElement.width;
+    const height = renderer.domElement.height;
+    if (!width || !height) return null;
+
+    // Точка-подсказка привязки — служебный элемент интерфейса, в чертёж не идёт
+    hideSnapIndicator();
+    // Размеры и подписи к этому моменту уже стоят «по камере»
+    updateAnnotationLayout();
+
+    if (!sheetSvgRenderer) {
+        sheetSvgRenderer = new SVGRenderer();
+        sheetSvgRenderer.setQuality('high');
+        // Без ограничения точности координаты пишутся «как есть» и файл
+        // раздувается в разы: 2 знака после запятой — это 0.01 px (0.002 мм)
+        sheetSvgRenderer.setPrecision(2);
+    }
+    sheetSvgRenderer.setSize(width, height);
+
+    let drawingStyle = null;
+    const hiddenSprites = [];
+
+    try {
+        drawingStyle = applyDrawingStyle();
+
+        // SVGRenderer рисует спрайты сплошными прямоугольниками цвета
+        // материала — подписи размеров и выносок стали бы белыми «кляксами»
+        // поверх рёбер. Прячем их на время снимка: линии аннотаций остаются.
+        scene.traverse((obj) => {
+            if (obj.isSprite && obj.visible) {
+                obj.visible = false;
+                hiddenSprites.push(obj);
+            }
+        });
+
+        // Projector читает уже посчитанные мировые матрицы, а WebGL-рендер
+        // (который обычно их обновляет) здесь не вызывается
+        scene.updateMatrixWorld(true);
+        camera.updateMatrixWorld(true);
+
+        sheetSvgRenderer.render(scene, camera);
+
+        const serializer = new XMLSerializer();
+        const inner = Array.from(sheetSvgRenderer.domElement.childNodes)
+            .map((node) => serializer.serializeToString(node))
+            .join('\n');
+
+        return inner || null;
+    } catch (err) {
+        console.error('[Export SVG] Не удалось построить векторный кадр', err);
+        return null;
+    } finally {
+        hiddenSprites.forEach((sprite) => { sprite.visible = true; });
+        restoreDrawingStyle(drawingStyle);
+        // Вьювер возвращается к обычному виду сразу, не дожидаясь кадра анимации
+        renderFrame();
+    }
+}
+
 // Локальная копия библиотеки (на случай, если CDN в index.html недоступен)
 const EXPORT_LIB_FALLBACK = {
     jspdf: 'libs/jspdf.umd.min.js'
@@ -3778,6 +3850,238 @@ async function composeSheetCanvas(sheet, sceneImage, viewRect) {
     // Рамка и основная надпись ложатся поверх вида
     ctx.drawImage(sheet.canvas, 0, 0);
     return canvas;
+}
+
+// ==================== Экспорт чертежа в SVG (вектор) ====================
+// Лист собирается как SVG-документ в миллиметрах: рамка, основная надпись и
+// сам 3D-вид — векторы, поэтому файл масштабируется без потерь и правится в
+// любом редакторе. Растровый PDF-пайплайн (captureSceneImage / composeSheetCanvas
+// / jsPDF) не затрагивается — это независимая ветка экспорта.
+
+// Текст в SVG-штампе меряем тем же канвасом и тем же шрифтом, что и растровый
+// лист: переносы строк и ужатие кегля совпадают с PDF-версией.
+let sheetMeasureContext = null;
+
+function getSheetMeasureContext() {
+    if (!sheetMeasureContext) {
+        sheetMeasureContext = document.createElement('canvas').getContext('2d');
+    }
+    return sheetMeasureContext;
+}
+
+// Ширина строки в миллиметрах — в тех же единицах, в которых задан лист
+function measureSheetTextMm(text, sizeMm, weight = 400) {
+    const ctx = getSheetMeasureContext();
+    if (!ctx) return 0;
+
+    const px = mmToPx(1);
+    ctx.font = `${weight} ${sizeMm * px}px ${SHEET_FONT}`;
+    return ctx.measureText(String(text == null ? '' : text)).width / px;
+}
+
+// Пользовательские строки (наименование, организация) идут в XML как есть —
+// амперсанды и угловые скобки сломали бы документ
+function escapeSvgText(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+// Координаты и толщины листа — в мм; 0.001 мм заведомо точнее печати
+function svgNumber(value) {
+    return String(Math.round(value * 1000) / 1000);
+}
+
+// Текстовая нода штампа. Шрифт в мм (1 user unit листа = 1 мм), dy="0.35em"
+// ставит оптический центр строки на y — аналог textBaseline = 'middle'
+function sheetTextSvg(text, xMm, yMm, sizeMm, options = {}) {
+    const anchor = options.align === 'left' ? 'start'
+        : options.align === 'right' ? 'end' : 'middle';
+
+    return `<text x="${svgNumber(xMm)}" y="${svgNumber(yMm)}"`
+        + ' font-family="Roboto, \'Segoe UI\', Arial, sans-serif"'
+        + ` font-size="${svgNumber(sizeMm)}"`
+        + ` font-weight="${options.weight || 400}" fill="#000000"`
+        + ` text-anchor="${anchor}" dy="0.35em">${escapeSvgText(text)}</text>`;
+}
+
+// Перенос строк по ширине графы (аналог wrapSheetText для канваса)
+function wrapSheetTextSvg(text, maxWidthMm, sizeMm, weight = 600) {
+    const words = String(text == null ? '' : text).split(/\s+/).filter(Boolean);
+    const lines = [];
+    let current = '';
+
+    words.forEach((word) => {
+        const candidate = current ? `${current} ${word}` : word;
+        if (current && measureSheetTextMm(candidate, sizeMm, weight) > maxWidthMm) {
+            lines.push(current);
+            current = word;
+        } else {
+            current = candidate;
+        }
+    });
+
+    if (current) lines.push(current);
+    return lines.length ? lines : [''];
+}
+
+// Текст в графе фиксированной ширины: сначала ужимаем кегль (шаг 0.5 мм, но не
+// мельче 2 мм), затем обрезаем с многоточием — как drawFittedText для канваса
+function fittedTextSvg(text, xMm, yMm, maxWidthMm, sizeMm, options = {}) {
+    const weight = options.weight || 400;
+    const value = String(text == null ? '' : text);
+
+    let size = sizeMm;
+    while (size > 2 && measureSheetTextMm(value, size, weight) > maxWidthMm) {
+        size = Math.max(2, size - 0.5);
+    }
+
+    let fitted = value;
+    while (fitted.length > 1 && measureSheetTextMm(`${fitted}…`, size, weight) > maxWidthMm) {
+        fitted = fitted.slice(0, -1);
+    }
+    if (fitted !== value) fitted += '…';
+
+    return sheetTextSvg(fitted, xMm, yMm, size, { ...options, weight });
+}
+
+// Основная надпись по ГОСТ 2.104, форма 1 (185 × 55 мм) — векторный аналог
+// drawTitleBlock. Координаты сразу в мм: лист задан в миллиметрах.
+function drawTitleBlockSvg(info) {
+    const bx = SHEET_MM.width - SHEET_MARGIN - TITLE_BLOCK_MM.width;
+    const by = SHEET_MM.height - SHEET_MARGIN - TITLE_BLOCK_MM.height;
+
+    const parts = [];
+    const line = (x1, y1, x2, y2, widthMm = 0.3) => {
+        parts.push(
+            `<line x1="${svgNumber(x1)}" y1="${svgNumber(y1)}" x2="${svgNumber(x2)}" y2="${svgNumber(y2)}"`
+            + ` stroke="#000000" stroke-width="${svgNumber(widthMm)}"/>`
+        );
+    };
+
+    // Внешний контур штампа — основная линия
+    parts.push(
+        `<rect x="0" y="0" width="${svgNumber(TITLE_BLOCK_MM.width)}" height="${svgNumber(TITLE_BLOCK_MM.height)}"`
+        + ' fill="none" stroke="#000000" stroke-width="0.5"/>'
+    );
+
+    // Левая часть, 65 мм: строки по 5 мм + колонки
+    for (let y = 5; y < 55; y += 5) line(0, y, 65, y);
+    [7, 17, 40, 55].forEach((x) => line(x, 0, x, 30));      // таблица изменений
+    [17, 40, 55].forEach((x) => line(x, 30, x, 55));        // блок подписей
+    line(65, 0, 65, 55);
+
+    // Правая часть: обозначение, наименование, масштаб/лист, организация
+    line(65, 6, 185, 6);
+    line(65, 25, 185, 25);
+    line(65, 40, 185, 40);
+    [105, 145].forEach((x) => line(x, 25, x, 40));
+
+    // Шапка таблицы изменений
+    [
+        { text: 'Изм.', x: 3.5 },
+        { text: 'Лист', x: 12 },
+        { text: '№ докум.', x: 28.5 },
+        { text: 'Подп.', x: 47.5 },
+        { text: 'Дата', x: 60 }
+    ].forEach((cell) => parts.push(sheetTextSvg(cell.text, cell.x, 2.5, 2.5)));
+
+    // Блок подписей: слева — графа, справа — фамилия (если заполнена)
+    [
+        { title: 'Разраб.', value: info.developed },
+        { title: 'Пров.', value: info.checked },
+        { title: 'Т.контр.', value: '' },
+        { title: 'Н.контр.', value: '' },
+        { title: 'Утв.', value: '' }
+    ].forEach((row, index) => {
+        const y = 32.5 + index * 5;
+        parts.push(sheetTextSvg(row.title, 8.5, y, 2.5));
+        if (row.value) parts.push(fittedTextSvg(row.value, 28.5, y, 20, 2.6));
+    });
+
+    // Обозначение документа
+    parts.push(fittedTextSvg(info.code, 125, 3, 114, 3, { weight: 600 }));
+
+    // Наименование: перенос по словам, до трёх строк, каждая — по ширине графы
+    const nameMaxWidthMm = TITLE_BLOCK_MM.width - 65 - 10;
+    const nameLines = wrapSheetTextSvg(info.project, nameMaxWidthMm, 4.5).slice(0, 3);
+    nameLines.forEach((textLine, index) => {
+        const offset = (index - (nameLines.length - 1) / 2) * 6;
+        parts.push(fittedTextSvg(textLine, 125, 15.5 + offset, nameMaxWidthMm, 4.5, { weight: 600 }));
+    });
+
+    // Масштаб / Лист / Листов
+    [
+        { title: 'Масштаб', value: info.scale, x1: 65, x2: 105 },
+        { title: 'Лист', value: info.sheet, x1: 105, x2: 145 },
+        { title: 'Листов', value: info.sheets, x1: 145, x2: 185 }
+    ].forEach((cell) => {
+        parts.push(sheetTextSvg(cell.title, cell.x1 + 2, 28.5, 2.5, { align: 'left' }));
+        parts.push(fittedTextSvg(cell.value, (cell.x1 + cell.x2) / 2, 34, cell.x2 - cell.x1 - 4, 4, { weight: 600 }));
+    });
+
+    // Организация
+    parts.push(fittedTextSvg(info.org, 125, 47.5, 114, 5, { weight: 600 }));
+
+    return `<g transform="translate(${svgNumber(bx)} ${svgNumber(by)})">\n${parts.join('\n')}\n</g>`;
+}
+
+// Лист А4, альбомный: подложка + векторный вид + рамка по ГОСТ 2.301 +
+// основная надпись. Размеры страницы в мм, поэтому при печати масштаб 1:1.
+function composeSheetSvg(viewSvgInner, info) {
+    const mmPerPx = 25.4 / SHEET_DPI;
+
+    // Место вида считаем той же функцией, что и для PDF (она возвращает
+    // прямоугольник в пикселях листа при 150 DPI), и переводим его в мм
+    const viewRect = getViewRectOnSheet();
+    const viewX = viewRect.x * mmPerPx;
+    const viewY = viewRect.y * mmPerPx;
+    const viewW = viewRect.width * mmPerPx;
+    const viewH = viewRect.height * mmPerPx;
+
+    // Внутренние координаты SVGRenderer центрированы (viewBox: -w/2 -h/2 w h),
+    // поэтому сдвигаем вид в центр его прямоугольника. Коэффициент k — мм на
+    // пиксель кадра: прямоугольник уже вписан в лист с сохранением пропорций,
+    // поэтому берём min по сторонам и кадр гарантированно не вылезет за место.
+    // Размер кадра — тот же WebGL-канвас, с которого снимался SVG-вид.
+    const element = renderer ? renderer.domElement : null;
+    const sceneW = element && element.width ? element.width : 0;
+    const sceneH = element && element.height ? element.height : 0;
+    const scale = (sceneW && sceneH)
+        ? Math.min(viewW / sceneW, viewH / sceneH)
+        : mmPerPx;
+
+    const transform = `translate(${svgNumber(viewX + viewW / 2)} ${svgNumber(viewY + viewH / 2)})`
+        + ` scale(${Number(scale.toFixed(6))})`;
+
+    const frameX = SHEET_MARGIN_LEFT;
+    const frameY = SHEET_MARGIN;
+    const frameW = SHEET_MM.width - SHEET_MARGIN_LEFT - SHEET_MARGIN;
+    const frameH = SHEET_MM.height - SHEET_MARGIN * 2;
+
+    return [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${SHEET_MM.width}mm" height="${SHEET_MM.height}mm"`
+        + ` viewBox="0 0 ${SHEET_MM.width} ${SHEET_MM.height}">`,
+        // Заголовок виден в списке слоёв редактора и в подсказке браузера
+        `<title>${escapeSvgText(info.project || 'Чертёж')}</title>`,
+        `<desc>Лист А4 по ГОСТ 2.301/2.104, обозначение ${escapeSvgText(info.code || '')}</desc>`,
+        `<rect width="${SHEET_MM.width}" height="${SHEET_MM.height}" fill="#ffffff"/>`,
+        // xmlns на группе вида: внутренняя разметка SVGRenderer может прийти
+        // без объявления пространства имён (XMLSerializer и браузеры кладут его
+        // на корень каждого узла), а без него SVG-редактор не отрисует вид
+        `<g transform="${transform}" xmlns="http://www.w3.org/2000/svg">`,
+        viewSvgInner,
+        '</g>',
+        // Рамка основной линией — поверх вида, как на растровом листе
+        `<rect x="${svgNumber(frameX)}" y="${svgNumber(frameY)}"`
+        + ` width="${svgNumber(frameW)}" height="${svgNumber(frameH)}"`
+        + ' fill="none" stroke="#000000" stroke-width="0.7"/>',
+        drawTitleBlockSvg(info),
+        '</svg>'
+    ].join('\n');
 }
 
 // Экспорт текущего вида в PDF: лист А4 (альбомный) с рамкой и штампом
@@ -3845,6 +4149,83 @@ async function exportPdf() {
         console.error('[Export PDF]', err);
         showNotification('Не удалось создать PDF: ' + (err.message || 'ошибка'), 'error');
     } finally {
+        if (button) button.disabled = false;
+    }
+}
+
+// Экспорт текущего вида в векторный SVG: тот же лист А4, но без растра —
+// рамка, штамп и 3D-вид остаются редактируемыми векторами
+async function exportSvg() {
+    if (!currentModel) {
+        showNotification('Сначала загрузите модель', 'info');
+        return;
+    }
+
+    // Второй экспорт поверх открытого окна не запускаем
+    if (isModalOpen()) return;
+
+    const button = document.getElementById('export-svg');
+    if (button) button.disabled = true;
+
+    // Сечение на время снимка выключаем, но состояние пользователя помним
+    let restoreSection = false;
+
+    try {
+        // 1. Штамп: те же графы, что и для PDF, значения запоминаются
+        const info = await openDrawingInfoModal();
+        if (!info) return;      // окно закрыли — лист не формируем
+
+        saveDrawingInfo(info);
+
+        // 2. SVGRenderer не умеет плоскости отсечения и трафарет: с включённым
+        // сечением на лист попал бы «разрезанный» вид. Честнее сказать об этом
+        // и снять сечение на время снимка, чем молча отдать пустой лист.
+        if (sectionState.enabled) {
+            restoreSection = true;
+            showNotification('Сечение не поддерживается в SVG, будет экспортирован вид без сечения', 'info');
+            setSectionEnabled(false);
+        }
+
+        // 3. Векторный кадр 3D-вида в стиле «Чертёж»
+        const viewSvg = captureSceneSvg();
+        if (!viewSvg) throw new Error('не удалось получить векторный вид сцены');
+
+        // 4. Лист: рамка по ГОСТ 2.301 + основная надпись по ГОСТ 2.104
+        const sheetSvg = composeSheetSvg(viewSvg, {
+            project: info.name,
+            code: info.code || info.name,
+            scale: info.scale,
+            sheet: info.sheet,
+            sheets: info.sheets,
+            org: info.org,
+            developed: info.developed,
+            checked: info.checked
+        });
+
+        // 5. Имя файла не должно ломать путь сохранения (Windows: \ / : * ? " < > |),
+        // а точка или пробел в конце имени запрещены в NTFS
+        const safeName = info.name.replace(/[\\/:*?"<>|]+/g, '-').trim().replace(/[. ]+$/, '')
+            || 'chertezh';
+
+        const blob = new Blob([sheetSvg], { type: 'image/svg+xml;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${safeName}.svg`;
+        // Ссылка на время клика — в документе: так скачивание стартует и там,
+        // где клик по «отвязанному» якорю игнорируется
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        // Ссылку освобождаем после старта загрузки, а не в том же тике
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+        showNotification('Чертёж сохранён в SVG', 'success');
+    } catch (err) {
+        console.error('[Export SVG]', err);
+        showNotification('Не удалось создать SVG: ' + (err.message || 'ошибка'), 'error');
+    } finally {
+        if (restoreSection) setSectionEnabled(true);
         if (button) button.disabled = false;
     }
 }
@@ -3959,6 +4340,7 @@ window.toggleMeasureMode = toggleMeasureMode;
 window.toggleCalloutMode = toggleCalloutMode;
 window.clearMeasurements = clearMeasurements;
 window.exportPdf = exportPdf;
+window.exportSvg = exportSvg;
 window.toggleSection = toggleSection;
 window.setSectionAxis = setSectionAxis;
 window.setSectionPosition = setSectionPosition;

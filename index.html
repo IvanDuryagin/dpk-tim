@@ -145,6 +145,16 @@
                 <span class="btn-text">Экспорт в PDF</span>
             </button>
 
+            <button class="btn btn-outline" id="export-svg" onclick="exportSvg()" title="Экспорт чертежа в SVG (A4, векторная рамка, штамп и вид)">
+                <!-- Лист с «узлами» вектора: тот же документ, но без растра -->
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                    <polyline points="14 2 14 8 20 8"></polyline>
+                    <path d="M7 17c2.5 0 3-6 5.5-6s3 6 5.5 6"></path>
+                </svg>
+                <span class="btn-text">Экспорт в SVG</span>
+            </button>
+
             <button class="btn btn-outline" id="clear-selection-btn" onclick="clearSelection()" title="Снять выделение с элемента (Esc)">
                 <!-- Курсор, рядом с которым стоит крестик: «убрать выбор» -->
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
