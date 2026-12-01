@@ -114,17 +114,64 @@ body {
     overflow: hidden;
 }
 
-.panel {
-    background: var(--bg-panel);
-    backdrop-filter: blur(16px);
+.app-layout > .panel {
+    position: relative;
+    overflow: hidden;
+    /* Панель — колонка, чтобы .tree-container / .properties-panel
+       получали ограниченную высоту через flex: 1 и работал overflow-y: auto */
     display: flex;
     flex-direction: column;
-    z-index: 10;
-    overflow: hidden;
+    min-height: 0;
 }
 
-.panel-left { border-right: 1px solid var(--border); }
-.panel-right { border-left: 1px solid var(--border); }
+.app-layout > .panel-left {
+    border-right: 1px solid var(--border);
+}
+
+.app-layout > .panel-right {
+    border-left: 1px solid var(--border);
+}
+
+/* Resizer handles — hover to show.
+   Ручка узкая (4px), чтобы не накрывать системный скроллбар панели */
+.app-layout > .panel-left::after,
+.app-layout > .panel-right::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 4px;
+    background: transparent;
+    cursor: col-resize;
+    transition: background 0.15s ease;
+    z-index: 50;
+}
+
+.app-layout > .panel-left::after {
+    right: 0;
+    left: auto;
+}
+
+.app-layout > .panel-right::after {
+    /* Ручка правой панели — на внутренней границе с вьюпортом */
+    left: 0;
+    right: auto;
+}
+
+/* Резервируем полосу под ручку ресайзера: дерево (и его скроллбар)
+   заканчивается на 4px левее края панели, поэтому ручка не перекрывает
+   ползунок прокрутки — курсор над ним остаётся обычным, тянуть можно */
+.app-layout > .panel-left .tree-container {
+    margin-right: 4px;
+}
+
+.app-layout > .panel-left::after:hover,
+.app-layout > .panel-left::after:active,
+.app-layout > .panel-right::after:hover,
+.app-layout > .panel-right::after:active {
+    background: var(--accent);
+}
 
 .panel-header {
     height: 64px;
@@ -214,6 +261,13 @@ body {
     z-index: 50;
     gap: 20px;
     backdrop-filter: blur(4px);
+    transition: opacity 0.25s ease;
+}
+
+/* Плавное исчезновение после того, как полоска дошла до 100% */
+.loading-indicator.is-hiding {
+    opacity: 0;
+    pointer-events: none;
 }
 
 body.light-theme .loading-indicator {
@@ -235,6 +289,42 @@ body.light-theme .loading-indicator {
     color: var(--text-main);
     font-size: 1rem;
     font-weight: 500;
+    text-align: center;
+    padding: 0 16px;
+}
+
+/* Полоска реального прогресса скачивания GLB (см. setLoadingProgress в app.js) */
+.loading-progress {
+    width: min(320px, 60vw);
+    height: 6px;
+    border-radius: var(--radius-pill);
+    background: var(--border);
+    overflow: hidden;
+}
+
+.loading-progress-bar {
+    width: 0;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--accent);
+    transition: width 0.15s linear;
+    position: relative;
+    overflow: hidden;
+}
+
+/* Симулированный прогресс серверной конвертации: бегущий блик показывает,
+   что процесс жив, даже когда полоска замедлилась у 90% */
+.loading-progress.simulated .loading-progress-bar::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.4), transparent);
+    transform: translateX(-100%);
+    animation: loading-shimmer 1.4s linear infinite;
+}
+
+@keyframes loading-shimmer {
+    to { transform: translateX(100%); }
 }
 
 .btn {
@@ -265,15 +355,138 @@ body.light-theme .loading-indicator {
 
 .btn-icon { width: 36px; height: 36px; min-height: 36px; padding: 0; border-radius: 50%; }
 
+/* Стандартные виды камеры — компактный выпадающий список */
+.view-select {
+    padding: 6px 10px;
+    min-height: 36px;
+    max-width: 150px;
+    font-family: var(--font-main);
+    font-size: 0.85rem;
+    font-weight: 500;
+    color: var(--text-main);
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    cursor: pointer;
+    transition: all var(--transition);
+}
+
+.view-select:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+}
+
+.view-select:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* Нативный список раскрывается поверх тёмного интерфейса — задаём контраст */
+.view-select option {
+    color: #0f172a;
+    background: #f8fafc;
+}
+
+/* Выбор окраски модели — компактная строка над деревом */
+.model-color-wrap {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px 0 12px;
+}
+
+.model-color-label {
+    font-size: 0.8rem;
+    font-weight: 500;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+
+.model-color-select {
+    width: auto;
+    max-width: 150px;
+    min-height: 32px;
+    padding: 4px 10px;
+    font-size: 0.8rem;
+}
+
+/* Подпись версии и разработчика внизу левой панели */
+.app-version-footer {
+    flex-shrink: 0;
+    padding: 10px 16px 12px 16px;
+    /* не залезаем под 4px-ручку ресайзера панели */
+    margin-right: 4px;
+    border-top: 1px solid var(--border);
+    color: var(--text-muted);
+    font-size: 0.75rem;
+    line-height: 1.5;
+    text-align: center;
+}
+
+.app-version-footer a {
+    color: inherit;
+    text-decoration: underline;
+    text-decoration-color: var(--border);
+    transition: color var(--transition), text-decoration-color var(--transition);
+}
+
+.app-version-footer a:hover {
+    color: var(--accent);
+    text-decoration-color: var(--accent);
+}
+
+/* Переключатель проекции: иконка выбирается классом на body (как у темы) */
+.proj-toggle .icon-ortho { display: none; }
+body.proj-ortho .proj-toggle .icon-persp { display: none; }
+body.proj-ortho .proj-toggle .icon-ortho { display: block; }
+
+/* Активная ортогональная проекция */
+body.proj-ortho .proj-toggle {
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
 .icon-moon { display: none; }
 body.light-theme .icon-sun { display: none; }
 body.light-theme .icon-moon { display: block; }
 
 .tree-container {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
     padding: 10px 8px 20px 8px;
+}
+
+/* Поиск по дереву модели */
+.tree-search-wrap {
+    flex-shrink: 0;
+    padding: 10px 8px 0 8px;
+}
+
+.tree-search-input {
+    width: 100%;
+    padding: 8px 12px;
+    font-size: 0.85rem;
+    font-family: var(--font-main);
+    color: var(--text-main);
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-input);
+    outline: none;
+    transition: border-color var(--transition), box-shadow var(--transition);
+}
+
+.tree-search-input::placeholder {
+    color: var(--text-muted);
+}
+
+.tree-search-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .tree-empty,
@@ -327,6 +540,12 @@ body.light-theme .icon-moon { display: block; }
 .tree-label.selected {
     color: var(--accent);
     font-weight: 600;
+    background: var(--accent-soft);
+    border-radius: 4px;
+    /* Подложка выделения: отступы для «воздуха» вокруг текста,
+       отрицательные марджины компенсируют их — текст не сдвигается */
+    padding: 2px 6px;
+    margin: -2px -6px;
 }
 
 .tree-type {
@@ -341,6 +560,7 @@ body.light-theme .icon-moon { display: block; }
 
 .properties-panel {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     padding: 15px 20px 20px 20px;
 }
@@ -364,6 +584,38 @@ body.light-theme .icon-moon { display: block; }
     font-size: 0.75rem;
     color: var(--text-muted);
     line-height: 1.4;
+}
+
+/* Кнопка «Изолировать» в шапке свойств элемента */
+.props-isolate-btn {
+    width: 100%;
+    margin-top: 10px;
+    min-height: 32px;
+    padding: 5px 12px;
+    font-size: 0.8rem;
+}
+
+.props-isolate-btn svg {
+    width: 14px;
+    height: 14px;
+}
+
+.props-isolate-btn:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+/* Активный режим изоляции — кнопка «Показать всё» */
+.props-isolate-btn.isolated {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+.props-isolate-btn.isolated:hover {
+    background: var(--accent);
+    color: #fff;
 }
 
 .props-section-header {
@@ -452,6 +704,11 @@ body.light-theme .icon-moon { display: block; }
 @media (max-width: 1250px) {
     .app-layout { grid-template-columns: 280px 1fr 260px; }
     .btn-text { display: none !important; }
+    .view-select {
+        max-width: 96px;
+        padding: 4px 6px;
+        font-size: 0.78rem;
+    }
     .header-right .btn,
     .header-right a.btn {
         width: 38px !important;
@@ -495,4 +752,196 @@ body.light-theme .icon-moon { display: block; }
     font-size: 0.95rem;
     line-height: 1.5;
     margin-bottom: 8px;
+}
+
+/* ==================== Инструменты: линейка и сечение ==================== */
+
+/* Кнопка-переключатель активного инструмента (линейка) */
+.tool-toggle.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+.tool-toggle.active:hover {
+    background: var(--accent);
+    color: #fff;
+}
+
+/* Неактивные кнопки (например, «Очистить», пока измерений нет) */
+.btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+    transform: none !important;
+    box-shadow: none !important;
+}
+
+.btn:disabled:hover {
+    background: transparent;
+    border-color: var(--border);
+    color: var(--text-main);
+}
+
+/* В режиме измерения курсор на канвасе — перекрестие */
+body.measure-mode #viewer-container canvas {
+    cursor: crosshair !important;
+}
+
+/* В режиме выноски курсор на канвасе — тоже перекрестие */
+body.callout-mode #viewer-container canvas {
+    cursor: crosshair !important;
+}
+
+/* Подсказка режима измерения */
+.measure-hint {
+    position: absolute;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 8px 16px;
+    border-radius: var(--radius-pill);
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid var(--accent);
+    color: var(--text-main);
+    font-size: 0.85rem;
+    font-weight: 500;
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 40;
+    box-shadow: var(--shadow-card);
+}
+
+body.light-theme .measure-hint {
+    background: rgba(248, 250, 252, 0.92);
+}
+
+/* Панель сечения во вьюпорте */
+.section-panel {
+    position: absolute;
+    left: 16px;
+    bottom: 16px;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 268px;
+    padding: 12px 14px;
+    border-radius: var(--radius-card);
+    border: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.82);
+    backdrop-filter: blur(12px);
+    box-shadow: var(--shadow-card);
+    color: var(--text-main);
+    font-size: 0.82rem;
+}
+
+body.light-theme .section-panel {
+    background: rgba(248, 250, 252, 0.92);
+}
+
+.section-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.section-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+}
+
+.section-toggle input {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: transparent;
+    cursor: pointer;
+    transition: background var(--transition), border-color var(--transition);
+    position: relative;
+}
+
+.section-toggle input:checked {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+
+/* «галочка» рисуется двумя полосками: не нужен ни SVG, ни иконочный шрифт */
+.section-toggle input:checked::after {
+    content: "";
+    position: absolute;
+    left: 5px;
+    top: 1px;
+    width: 4px;
+    height: 9px;
+    border: solid #0b1220;
+    border-width: 0 2px 2px 0;
+    transform: rotate(43deg);
+}
+
+.section-toggle input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.section-axis {
+    max-width: 76px;
+    min-height: 30px;
+    padding: 4px 8px;
+    font-size: 0.8rem;
+}
+
+/* Ползунок положения плоскости сечения */
+.section-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--border);
+    outline: none;
+    cursor: pointer;
+}
+
+.section-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: none;
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.section-slider::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: none;
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.section-slider:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
+.section-value {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+body.section-on .section-value {
+    color: var(--accent);
 }

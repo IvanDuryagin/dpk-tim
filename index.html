@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ТИМ-ДПК | 3D Просмотрщик IFC</title>
 
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2360a5fa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5'/%3E%3C/svg%3E">
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2320bf6b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5'/%3E%3C/svg%3E">
 
     <link rel="stylesheet" href="style.css">
 
@@ -17,6 +17,12 @@
         }
     }
     </script>
+
+    <!-- Экспорт чертежа в PDF: лист (рамка + штамп + кадр сцены) собирается на
+         canvas, jsPDF упаковывает его в файл. Обычный UMD-скрипт с ESM-модулями
+         и importmap three.js не конфликтует. Если CDN недоступен, app.js
+         подхватит копию из libs/jspdf.umd.min.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 </head>
 <body>
 <script>
@@ -68,14 +74,78 @@
                 <span class="btn-text">Вписать</span>
             </button>
 
+            <button class="btn btn-outline tool-toggle" id="measure-toggle" onclick="toggleMeasureMode()" title="Измерить расстояние между двумя точками">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.41 2.41 0 0 1 0-3.4l2.6-2.6a2.41 2.41 0 0 1 3.4 0z"></path>
+                    <path d="m14.5 12.5 2-2"></path>
+                    <path d="m11.5 9.5 2-2"></path>
+                    <path d="m8.5 6.5 2-2"></path>
+                    <path d="m17.5 15.5 2-2"></path>
+                </svg>
+                <span class="btn-text">Измерить</span>
+            </button>
+
+            <button class="btn btn-outline tool-toggle" id="callout-toggle" onclick="toggleCalloutMode()" title="Выноска: клик по элементу, затем место полки">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="3" y1="21" x2="12" y2="12"></line>
+                    <line x1="12" y1="12" x2="21" y2="12"></line>
+                    <circle cx="3" cy="21" r="1.5"></circle>
+                </svg>
+                <span class="btn-text">Выноска</span>
+            </button>
+
+            <button class="btn btn-outline" id="measure-clear" onclick="clearMeasurements()" title="Очистить все измерения" disabled>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="3 6 5 6 21 6"></polyline>
+                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+                    <path d="M10 11v6"></path>
+                    <path d="M14 11v6"></path>
+                    <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+                </svg>
+                <span class="btn-text">Очистить</span>
+            </button>
+
+            <select id="view-select" class="view-select" title="Стандартный вид камеры" onchange="setView(this.value)">
+                <option value="iso">Изометрия</option>
+                <option value="top">Сверху</option>
+                <option value="front">Спереди</option>
+                <option value="right">Справа</option>
+            </select>
+
+            <button class="btn btn-outline proj-toggle" id="projection-toggle" onclick="toggleProjection()" title="Переключить на ортогональную проекцию">
+                <svg class="icon-persp" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+                    <circle cx="12" cy="13" r="4"></circle>
+                </svg>
+                <svg class="icon-ortho" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
+                    <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
+                    <line x1="12" y1="22.08" x2="12" y2="12"></line>
+                </svg>
+                <span class="btn-text" id="projection-label">Перспектива</span>
+            </button>
+
             <div class="header-divider"></div>
 
-            <a href="admin.html" class="btn btn-outline" title="Администратор">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width: 16px; height: 16px;">
-                    <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/>
+            <button class="btn btn-outline" id="export-pdf" onclick="exportPdf()" title="Экспорт чертежа в PDF (A4, рамка и штамп по ГОСТ)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                    <polyline points="14 2 14 8 20 8"></polyline>
+                    <line x1="12" y1="18" x2="12" y2="12"></line>
+                    <polyline points="9 15 12 18 15 15"></polyline>
                 </svg>
-                <span class="btn-text">Администратор</span>
-            </a>
+                <span class="btn-text">Экспорт в PDF</span>
+            </button>
+
+            <button class="btn btn-outline" id="clear-selection-btn" onclick="clearSelection()" title="Снять выделение с элемента (Esc)">
+                <!-- Курсор, рядом с которым стоит крестик: «убрать выбор» -->
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M4 2v16l3.5-3.5 2.5 5 2.5-1.2-2.5-5h5z"></path>
+                    <line x1="16" y1="14" x2="21" y2="19"></line>
+                    <line x1="21" y1="14" x2="16" y2="19"></line>
+                </svg>
+                <span class="btn-text">Снять выделение</span>
+            </button>
 
             <button class="btn btn-outline btn-icon" onclick="toggleTheme()" title="Сменить тему">
                 <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -99,8 +169,25 @@
     <main class="app-layout">
         <aside class="panel panel-left">
             <div class="panel-header header-palette">Структура модели</div>
+            <div class="model-color-wrap">
+                <label class="model-color-label" for="model-color-select">Цвет модели</label>
+                <select id="model-color-select" class="view-select model-color-select" title="Цвет окраски модели">
+                    <option value="default">По умолчанию</option>
+                    <option value="white">Белый</option>
+                    <option value="blue">Синий</option>
+                    <option value="green">Зелёный</option>
+                    <option value="orange">Оранжевый</option>
+                </select>
+            </div>
+            <div class="tree-search-wrap">
+                <input type="text" id="tree-search" class="tree-search-input" placeholder="Поиск по имени..." autocomplete="off">
+            </div>
             <div id="ifc-tree" class="tree-container">
                 <p class="tree-empty">Загрузите IFC файл, чтобы увидеть структуру модели</p>
+            </div>
+            <div class="app-version-footer">
+                v.2.0.0 © 2026 Разработал:
+                <a href="mailto:duryagin1995@yandex.ru">duryagin1995@yandex.ru</a>.
             </div>
         </aside>
 
@@ -120,6 +207,27 @@
             <div id="loading-indicator" class="loading-indicator" style="display: none;">
                 <div class="loading-spinner"></div>
                 <div class="loading-text">Конвертация и загрузка модели...</div>
+                <div id="loading-progress" class="loading-progress" style="display: none;">
+                    <div id="loading-progress-bar" class="loading-progress-bar"></div>
+                </div>
+            </div>
+
+            <div id="measure-hint" class="measure-hint" style="display: none;"></div>
+
+            <div id="section-panel" class="section-panel" style="display: none;">
+                <div class="section-panel-head">
+                    <label class="section-toggle" title="Включить плоскость сечения">
+                        <input type="checkbox" id="section-enabled" onchange="toggleSection(this.checked)">
+                        <span>Сечение</span>
+                    </label>
+                    <select id="section-axis" class="view-select section-axis" title="Ось сечения" onchange="setSectionAxis(this.value)">
+                        <option value="x">X</option>
+                        <option value="y">Y</option>
+                        <option value="z">Z</option>
+                    </select>
+                </div>
+                <input type="range" id="section-slider" class="section-slider" min="0" max="1" step="0.001" value="1" oninput="setSectionPosition(this.value)">
+                <div class="section-value" id="section-value">—</div>
             </div>
         </section>
 

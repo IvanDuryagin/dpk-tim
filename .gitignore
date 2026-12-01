@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# 3D-модели и выгруженные чертежи — слишком тяжёлые для репозитория
+*.ifc
+*.glb
+*.gltf
+*.pdf
+
+# Редакторы и ОС
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Черновые заметки
+discr.txt

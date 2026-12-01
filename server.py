@@ -1,4 +1,4 @@
-from flask import Flask, request, send_file, send_from_directory, after_this_request
+from flask import Flask, request, send_from_directory, Response
 from flask_cors import CORS
 import ifcopenshell
 import ifcopenshell.geom
@@ -6,12 +6,41 @@ import ifcopenshell.util.shape
 import trimesh
 import tempfile
 import os
+import multiprocessing
+import time
 
 app = Flask(__name__, static_folder='.', static_url_path='')
 CORS(app)
 
 # Увеличиваем лимит размера загружаемого файла до 500 МБ
 app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024
+
+
+# ---------------------------------------------------------------------------
+# Настройки конвертации больших IFC (десятки тысяч элементов)
+# ---------------------------------------------------------------------------
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# ifcopenshell.geom.iterator распараллеливает разбор геометрии на уровне C++.
+# Это и есть поддерживаемый в ifcopenshell аналог multiprocessing: отдельные
+# Python-процессы не нужны (каждому пришлось бы заново открывать IFC-файл и
+# сериализовать результаты обратно в родительский процесс).
+CPU_COUNT = multiprocessing.cpu_count() or 1
+GEOM_THREADS = max(1, _env_int('IFC_GEOM_THREADS', CPU_COUNT))
+
+# Базовое слияние геометрии: все меши одного IFC-типа (например, все IfcWall)
+# склеиваются в один узел GLB. Это уменьшает количество узлов отрисовки, но
+# клик по модели начинает выбирать всю группу однотипных элементов, а не
+# отдельный элемент (пер-элементные свойства/изоляция на фронтенде при этом
+# теряют смысл). Поэтому по умолчанию режим выключен — включается явно:
+#     IFC_MERGE_BY_TYPE=1 python server.py
+MERGE_BY_TYPE = os.environ.get('IFC_MERGE_BY_TYPE', '0') == '1'
 
 # Запрещаем браузеру кэшировать статику, чтобы app.js всегда был свежим
 @app.after_request
@@ -25,87 +54,214 @@ def add_header(response):
 def index():
     return send_from_directory('.', 'index.html')
 
+def _create_iterator(settings, ifc_file):
+    """Создаёт C++ итератор геометрии с фильтрацией проёмов.
+
+    IfcOpeningElement не должен попадать в сцену: это вырезы в стенах/плитах,
+    их геометрия уже учтена булевыми операциями при обработке родителя.
+    """
+    return ifcopenshell.geom.iterator(
+        settings,
+        ifc_file,
+        num_threads=GEOM_THREADS,
+        exclude=['IfcOpeningElement'],
+    )
+
+
+def _element_to_mesh(element, used_node_names, fallback_index):
+    """Превращает элемент итератора в trimesh.Trimesh с IFC-метаданными.
+
+    Возвращает (mesh, node_name) или (None, None), если у элемента нет
+    пригодной для просмотра геометрии.
+    """
+    geometry = getattr(element, 'geometry', None)
+    if geometry is None:
+        return None, None
+
+    verts = ifcopenshell.util.shape.get_vertices(geometry)
+    faces = ifcopenshell.util.shape.get_faces(geometry)
+    if len(verts) == 0 or len(faces) == 0:
+        return None, None
+
+    # Метаданные берём прямо из элемента итератора — без повторного поиска
+    # продукта в IFC. guid/name/type заполняются C++ ядром.
+    guid = element.guid or f'element_{fallback_index}'
+    name = element.name or 'Элемент'
+    ifc_type = element.type or 'IfcProduct'
+
+    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+    mesh.metadata = {
+        'GlobalId': guid,
+        'Name': name,
+        'Type': ifc_type,
+    }
+
+    # trimesh молча перезаписывает узел с уже существующим именем, поэтому
+    # гарантируем уникальность (на случай нескольких репрезентаций продукта).
+    node_name = guid
+    if node_name in used_node_names:
+        node_name = f'{guid}_{fallback_index}'
+    used_node_names.add(node_name)
+
+    return mesh, node_name
+
+
+
 @app.route('/convert', methods=['POST'])
 def convert_ifc():
     file = request.files.get('file')
     if not file:
         return "No file provided", 400
-        
+
     tmp_ifc = tempfile.NamedTemporaryFile(delete=False, suffix='.ifc')
     ifc_path = tmp_ifc.name
     tmp_ifc.close()
     file.save(ifc_path)
-        
+
     glb_path = ifc_path + '.glb'
 
-    try:
-        ifc_file = ifcopenshell.open(ifc_path)
-        settings = ifcopenshell.geom.settings()
-        settings.set(settings.USE_WORLD_COORDS, True)
-        # WELD_VERTICES предотвращает ошибку "int too big to convert" на Windows
-        settings.set(settings.WELD_VERTICES, True) 
-        
-        scene = trimesh.Scene()
-        products = ifc_file.by_type("IfcProduct")
-        print(f"Найдено элементов: {len(products)}")
-        
-        for product in products:
-            if product.is_a("IfcOpeningElement") or not product.Representation:
-                continue
+    def cleanup_files():
+        for path in (ifc_path, glb_path):
             try:
-                shape = ifcopenshell.geom.create_shape(settings, product)
-                if not shape or not shape.geometry:
-                    continue
-                    
-                verts = ifcopenshell.util.shape.get_vertices(shape.geometry)
-                faces = ifcopenshell.util.shape.get_faces(shape.geometry)
-                
-                if len(verts) == 0 or len(faces) == 0:
-                    continue
-                    
-                mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-                
-                mesh.metadata = {
-                    'GlobalId': product.GlobalId,
-                    'Name': product.Name or 'Элемент',
-                    'Type': product.is_a()
-                }
-                scene.add_geometry(mesh, node_name=product.GlobalId, geom_name=product.is_a())
+                if os.path.exists(path):
+                    os.remove(path)
             except Exception as e:
-                print(f"Пропущен {product.GlobalId}: {repr(e)}")
+                print(f"Не удалось удалить временный файл {path}: {e}")
+
+    try:
+        started = time.time()
+        ifc_file = ifcopenshell.open(ifc_path)
+
+        settings = ifcopenshell.geom.settings()
+        settings.set('use-world-coords', True)
+        # WELD_VERTICES предотвращает ошибку "int too big to convert" на Windows
+        # и заодно склеивает дублирующиеся вершины — меньше данных в GLB.
+        settings.set('weld-vertices', True)
+
+        products_total = len(ifc_file.by_type('IfcProduct'))
+        print(f"Найдено элементов: {products_total}; потоков геометрии: {GEOM_THREADS}; "
+              f"слияние по типам: {'вкл' if MERGE_BY_TYPE else 'выкл'}")
+
+        iterator = _create_iterator(settings, ifc_file)
+        if not iterator.initialize():
+            cleanup_files()
+            return "Не удалось извлечь геометрию из IFC файла", 400
+
+        scene = trimesh.Scene()
+        used_node_names = set()
+        # При включённом слиянии копим меши по IFC-типу и склеиваем в конце.
+        merged_parts = {} if MERGE_BY_TYPE else None
+        processed = 0
+        skipped = 0
+        last_progress = -1
+
+        while True:
+            try:
+                element = iterator.get()
+            except Exception as e:
+                # Ошибка на конкретном элементе не должна обрывать конвертацию.
+                skipped += 1
+                print(f"Пропущен элемент (iterator.get): {repr(e)}")
+                if not iterator.next():
+                    break
                 continue
 
+            try:
+                mesh, node_name = _element_to_mesh(element, used_node_names, processed)
+                if mesh is not None:
+                    if MERGE_BY_TYPE:
+                        merged_parts.setdefault(mesh.metadata['Type'], []).append(mesh)
+                    else:
+                        scene.add_geometry(
+                            mesh,
+                            node_name=node_name,
+                            geom_name=mesh.metadata['Type'],
+                        )
+                    processed += 1
+                else:
+                    skipped += 1
+            except Exception as e:
+                skipped += 1
+                print(f"Пропущен элемент: {repr(e)}")
+
+            # Прогресс итератора (0..100) печатаем не чаще, чем раз в 5%.
+            progress = iterator.progress()
+            if progress - last_progress >= 5:
+                last_progress = progress
+                elapsed = time.time() - started
+                print(f"Геометрия: {progress}% ({processed} мешей, пропущено {skipped}, {elapsed:.0f} c)")
+
+            if not iterator.next():
+                break
+
+        if MERGE_BY_TYPE:
+            for ifc_type, meshes in merged_parts.items():
+                try:
+                    combined = trimesh.util.concatenate(meshes) if len(meshes) > 1 else meshes[0]
+                except Exception as e:
+                    print(f"Не удалось слить {ifc_type}: {repr(e)}; добавляю по отдельности")
+                    for i, mesh in enumerate(meshes):
+                        scene.add_geometry(mesh, node_name=f'{ifc_type}_{i}', geom_name=ifc_type)
+                    continue
+                combined.metadata = {
+                    'GlobalId': f'merged:{ifc_type}',
+                    'Name': f'{ifc_type} ({len(meshes)} элем.)',
+                    'Type': ifc_type,
+                }
+                scene.add_geometry(combined, node_name=f'merged_{ifc_type}', geom_name=ifc_type)
+
         if len(scene.geometry) == 0:
+            cleanup_files()
             return "Не удалось извлечь геометрию из IFC файла", 400
 
         scene.export(glb_path)
-        
-        # Удаляем временные файлы ПОСЛЕ того, как Flask отдаст их клиенту
-        @after_this_request
-        def remove_files(response):
-            try:
-                if os.path.exists(ifc_path):
-                    os.remove(ifc_path)
-                if os.path.exists(glb_path):
-                    os.remove(glb_path)
-            except Exception as e:
-                print(f"Не удалось удалить временные файлы: {e}")
-            return response
+        elapsed = time.time() - started
+        size_mb = os.path.getsize(glb_path) / (1024 * 1024)
+        print(f"Готово: {len(scene.geometry)} геометрий, {elapsed:.1f} c, GLB {size_mb:.1f} МБ")
 
-        return send_file(glb_path, as_attachment=True, download_name="model.glb")
-        
+        glb_size = os.path.getsize(glb_path)
+
+        def stream_glb(path):
+            """Отдаёт GLB чанками и гарантированно чистит временные файлы.
+
+            На Windows нельзя удалить файл, пока он открыт, поэтому очистка
+            выполняется в finally после закрытия файла: и при успешной
+            отправке, и при обрыве соединения клиентом.
+            """
+            try:
+                with open(path, 'rb') as fh:
+                    while True:
+                        chunk = fh.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                cleanup_files()
+
+        # Явный Content-Length нужен фронтенду для реального прогресса
+        # скачивания (fetch + ReadableStream в app.js).
+        return Response(
+            stream_glb(glb_path),
+            mimetype="model/gltf-binary",
+            headers={
+                "Content-Disposition": 'attachment; filename="model.glb"',
+                "Content-Length": str(glb_size),
+            },
+        )
+
     except Exception as e:
         print("Критическая ошибка:", repr(e))
         # В случае ошибки чистим файлы немедленно
-        try:
-            if os.path.exists(ifc_path):
-                os.remove(ifc_path)
-            if os.path.exists(glb_path):
-                os.remove(glb_path)
-        except Exception:
-            pass
+        cleanup_files()
         return f"Ошибка конвертации: {repr(e)}", 500
 
+
 if __name__ == '__main__':
-    print("Сервер запущен на http://localhost:8080")
-    app.run(port=8080, debug=False)
+    print(f"Сервер запущен на http://localhost:8080 (потоков геометрии: {GEOM_THREADS})")
+    # threaded=True: пока один запрос конвертирует большой IFC, остальные
+    # запросы (статика, index.html) продолжают обслуживаться.
+    # У встроенного сервера Werkzeug нет таймаута на выполнение запроса —
+    # соединение не оборвётся, пока идёт конвертация. Если сервер будет
+    # опубликован через nginx/gunicorn, увеличьте там proxy_read_timeout /
+    # --timeout (например, до 600 с).
+    app.run(port=8080, debug=False, threaded=True)
