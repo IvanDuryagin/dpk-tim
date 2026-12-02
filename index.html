@@ -11,20 +11,26 @@
 
     <link rel="stylesheet" href="style.css">
 
+    <!-- three.js 0.156.0 лежит локально в libs/three/ (build/three.module.js +
+         весь examples/jsm/ в libs/three/addons/), поэтому приложение работает
+         без интернета. Пути относительные: libs/ уже внутри BASE_PATH и в
+         dev-режиме, и в .exe (--add-data "libs;libs"). Версию менять только
+         вместе с app.js — код рассчитан ровно на 0.156.0. -->
     <script type="importmap">
     {
         "imports": {
-            "three": "https://unpkg.com/three@0.156.0/build/three.module.js",
-            "three/addons/": "https://unpkg.com/three@0.156.0/examples/jsm/"
+            "three": "./libs/three/three.module.js",
+            "three/addons/": "./libs/three/addons/"
         }
     }
     </script>
 
     <!-- Экспорт чертежа в PDF: лист (рамка + штамп + кадр сцены) собирается на
          canvas, jsPDF упаковывает его в файл. Обычный UMD-скрипт с ESM-модулями
-         и importmap three.js не конфликтует. Если CDN недоступен, app.js
-         подхватит копию из libs/jspdf.umd.min.js -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+         и importmap three.js не конфликтует. Локальная копия подключается сразу
+         (без ожидания сети); если её вдруг нет, app.js попробует её же ещё раз
+         через loadScriptOnce (EXPORT_LIB_FALLBACK.jspdf). -->
+    <script src="libs/jspdf.umd.min.js"></script>
 </head>
 <body>
 <script>

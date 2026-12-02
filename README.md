@@ -76,7 +76,8 @@ app.js        вся логика просмотрщика: сцена, анно
 index.html    разметка интерфейса
 style.css     оформление
 server.py     Flask-сервер: раздача статики и конвертация IFC → GLB
-libs/         jsPDF (UMD-сборка, работает офлайн)
+libs/         three.js 0.156.0 (three.module.js + весь examples/jsm/ в addons/)
+              и jsPDF (UMD-сборка) — всё локальное, интернет не нужен
 fonts/        шрифты интерфейса и штампа
 app.ico       иконка приложения (.exe) — сейчас заглушка, см. «Сборка в .exe»
 static/       favicon.ico для вкладки браузера (копия app.ico)
@@ -135,6 +136,13 @@ MSYS2_ARG_CONV_EXCL='*' pyinstaller --noconfirm --onefile --noconsole \
   а открывает системный браузер. Важно лишь, чтобы браузер по умолчанию
   поддерживал WebGL (Edge/Chrome/Firefox; на Windows 10 с IE11 по умолчанию
   назначьте Edge).
+- Готовый `.exe` работает **полностью офлайн**: three.js 0.156.0 и jsPDF
+  подключены из `libs/` (importmap в `index.html` указывает на
+  `./libs/three/three.module.js` и `./libs/three/addons/`), внешних CDN
+  в проекте нет. Интернет нужен только на этапе `pip install pyinstaller`.
+- Версия three.js зафиксирована на 0.156.0 и связана с `app.js`: код
+  просмотрщика рассчитан ровно на неё (REVISION 156). Обновлять
+  `libs/three/` нужно вместе с правками в `app.js`, а не по отдельности.
 - `build/`, `dist/`, `*.spec` — артефакты сборки, они в `.gitignore`
   и в репозиторий не попадают.
 
