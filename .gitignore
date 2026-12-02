@@ -21,3 +21,8 @@ Thumbs.db
 
 # Черновые заметки
 discr.txt
+
+# Сборка PyInstaller (артефакты, в git не нужны)
+build/
+dist/
+*.spec

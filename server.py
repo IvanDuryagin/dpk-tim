@@ -8,8 +8,20 @@ import tempfile
 import os
 import multiprocessing
 import time
+import sys
 
-app = Flask(__name__, static_folder='.', static_url_path='')
+# PyInstaller --onefile распаковывает статику во временную папку и подставляет её
+# путь в sys._MEIPASS. В режиме разработки (python server.py) BASE_PATH — папка
+# самого server.py, поэтому поведение не меняется.
+if getattr(sys, 'frozen', False):
+    BASE_PATH = sys._MEIPASS
+else:
+    BASE_PATH = os.path.dirname(os.path.abspath(__file__))
+
+# static_url_path='' сохранён: index.html ссылается на app.js/style.css/libs/fonts
+# из корня, а не из /static/, поэтому раздаётся весь BASE_PATH (static/ лежит
+# внутри него).
+app = Flask(__name__, static_folder=BASE_PATH, static_url_path='')
 CORS(app)
 
 # Увеличиваем лимит размера загружаемого файла до 500 МБ
@@ -52,7 +64,9 @@ def add_header(response):
 
 @app.route('/')
 def index():
-    return send_from_directory('.', 'index.html')
+    # Абсолютный BASE_PATH, а не '.': во frozen-сборке рабочий каталог — папка
+    # .exe (dist/), и относительный путь там привёл бы к 404 на главной.
+    return send_from_directory(BASE_PATH, 'index.html')
 
 def _create_iterator(settings, ifc_file):
     """Создаёт C++ итератор геометрии с фильтрацией проёмов.
@@ -257,11 +271,47 @@ def convert_ifc():
 
 
 if __name__ == '__main__':
+    # В оконной сборке (PyInstaller --noconsole) sys.stdout/sys.stderr равны None,
+    # и первый же print() внутри /convert уронил бы обработчик с AttributeError.
+    # Поэтому в frozen-режиме направляем вывод в лог рядом с .exe.
+    if getattr(sys, 'frozen', False) and (sys.stdout is None or sys.stderr is None):
+        _log = open(os.path.join(os.path.dirname(sys.executable), 'TIM-DPK.log'),
+                    'a', encoding='utf-8', buffering=1)
+        sys.stdout = sys.stdout or _log
+        sys.stderr = sys.stderr or _log
+
     print(f"Сервер запущен на http://localhost:8080 (потоков геометрии: {GEOM_THREADS})")
+
+    # Браузер открываем из отдельного потока: app.run() блокирует основной поток,
+    # а фиксированная пауза ненадёжна — распаковка --onefile и импорт ifcopenshell
+    # занимают разное время. Ждём, пока порт начнёт принимать соединения, и только
+    # потом зовём браузер (иначе вкладка откроется на «connection refused»).
+    import socket
+    import threading
+    import webbrowser
+
+    def _open_browser_when_ready(url, port, timeout=60):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with socket.socket() as probe:
+                probe.settimeout(0.5)
+                if probe.connect_ex(('127.0.0.1', port)) == 0:
+                    webbrowser.open(url)
+                    return
+            time.sleep(0.2)
+
+    threading.Thread(
+        target=_open_browser_when_ready,
+        args=('http://127.0.0.1:8080', 8080),
+        daemon=True,
+    ).start()
+
     # threaded=True: пока один запрос конвертирует большой IFC, остальные
     # запросы (статика, index.html) продолжают обслуживаться.
     # У встроенного сервера Werkzeug нет таймаута на выполнение запроса —
     # соединение не оборвётся, пока идёт конвертация. Если сервер будет
     # опубликован через nginx/gunicorn, увеличьте там proxy_read_timeout /
     # --timeout (например, до 600 с).
-    app.run(port=8080, debug=False, threaded=True)
+    # use_reloader=False обязателен для PyInstaller: иначе перезагрузчик
+    # запускает второй процесс и .exe дублируется/зависает.
+    app.run(port=8080, debug=False, threaded=True, use_reloader=False)
