@@ -77,12 +77,15 @@ def favicon():
     фиксирует MIME-тип image/svg+xml и max_age=0: иначе браузер может
     закешировать битую или устаревшую иконку. Заголовок Cache-Control: no-store
     дополнительно ставит add_header (after_request) — он применяется ко всем
-    ответам, включая этот.
+    ответам, включая этот. conditional=False отключает ответ 304 по ETag:
+    если клиент всё же пришлёт If-None-Match, он получит актуальный файл, а не
+    «не изменилось» — иконка не залипнет на старой версии после замены.
     """
     return send_from_directory(
         BASE_PATH, 'favicon.svg',
         mimetype='image/svg+xml',
         max_age=0,
+        conditional=False,
     )
 
 
