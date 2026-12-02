@@ -68,6 +68,24 @@ def index():
     # .exe (dist/), и относительный путь там привёл бы к 404 на главной.
     return send_from_directory(BASE_PATH, 'index.html')
 
+
+@app.route('/favicon.svg')
+def favicon():
+    """Отдаёт иконку вкладки из корня проекта.
+
+    Правило статики ('/<path:filename>') нашло бы файл и само, но явный route
+    фиксирует MIME-тип image/svg+xml и max_age=0: иначе браузер может
+    закешировать битую или устаревшую иконку. Заголовок Cache-Control: no-store
+    дополнительно ставит add_header (after_request) — он применяется ко всем
+    ответам, включая этот.
+    """
+    return send_from_directory(
+        BASE_PATH, 'favicon.svg',
+        mimetype='image/svg+xml',
+        max_age=0,
+    )
+
+
 def _create_iterator(settings, ifc_file):
     """Создаёт C++ итератор геометрии с фильтрацией проёмов.
 

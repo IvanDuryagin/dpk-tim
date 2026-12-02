@@ -80,7 +80,8 @@ libs/         three.js 0.156.0 (three.module.js + весь examples/jsm/ в addo
               и jsPDF (UMD-сборка) — всё локальное, интернет не нужен
 fonts/        шрифты интерфейса и штампа
 app.ico       иконка приложения (.exe) — сейчас заглушка, см. «Сборка в .exe»
-static/       favicon.ico для вкладки браузера (копия app.ico)
+favicon.svg   иконка вкладки браузера (отдаётся Flask'ом по /favicon.svg)
+static/       favicon.ico для старых браузеров (копия app.ico)
 ```
 
 ## Сборка в .exe (Windows)
@@ -96,6 +97,7 @@ MSYS2_ARG_CONV_EXCL='*' pyinstaller --noconfirm --onefile --noconsole \
   --add-data "index.html;." \
   --add-data "app.js;." \
   --add-data "style.css;." \
+  --add-data "favicon.svg;." \
   --add-data "libs;libs" \
   --add-data "fonts;fonts" \
   --add-data "static;static" \
@@ -151,9 +153,11 @@ MSYS2_ARG_CONV_EXCL='*' pyinstaller --noconfirm --onefile --noconsole \
 `app.ico` — **заглушка** (тёмно-зелёный квадрат с белой «Т»). Чтобы поставить
 свою иконку:
 
-1. Положите свой `app.ico` (multi-size: 16/32/48/256) в корень проекта,
-   заменив существующий.
-2. Скопируйте его же для вкладки браузера: `cp app.ico static/favicon.ico`.
-3. Пересоберите `.exe` командой выше — иконка обновится и в проводнике,
-   и во вкладке.
+1. Положите свой `favicon.svg` (вкладка) в корень проекта и свой `app.ico`
+   (multi-size: 16/32/48/256) в корень, заменив существующие.
+2. Скопируйте `.ico` для старых браузеров: `cp app.ico static/favicon.ico`.
+3. Пересоберите `.exe` командой выше — `--add-data "favicon.svg;."` кладёт SVG
+   внутрь бандла (Flask отдаёт его по `/favicon.svg`), `--icon="app.ico"` меняет
+   иконку в проводнике. Без пересборки новая иконка появится только в браузере
+   при запуске из исходников (`python server.py`).
 
