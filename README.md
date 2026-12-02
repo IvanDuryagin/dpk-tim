@@ -79,9 +79,9 @@ server.py     Flask-сервер: раздача статики и конвер�
 libs/         three.js 0.156.0 (three.module.js + весь examples/jsm/ в addons/)
               и jsPDF (UMD-сборка) — всё локальное, интернет не нужен
 fonts/        шрифты интерфейса и штампа
-app.ico       иконка приложения (.exe) — сейчас заглушка, см. «Сборка в .exe»
-favicon.svg   иконка вкладки браузера (отдаётся Flask'ом по /favicon.svg)
-static/       favicon.ico для старых браузеров (копия app.ico)
+favicon.svg   иконка вкладки браузера (Flask отдаёт её по /favicon.svg)
+favicon.ico   тот же рисунок, отрендеренный из favicon.svg (16/32/48/256):
+              иконка .exe и фолбэк для старых браузеров (/favicon.ico)
 ```
 
 ## Сборка в .exe (Windows)
@@ -93,14 +93,14 @@ static/       favicon.ico для старых браузеров (копия app
 pip install pyinstaller
 
 MSYS2_ARG_CONV_EXCL='*' pyinstaller --noconfirm --onefile --noconsole \
-  --name "TIM-DPK" --icon="app.ico" \
+  --name "TIM-DPK" --icon="favicon.ico" \
   --add-data "index.html;." \
   --add-data "app.js;." \
   --add-data "style.css;." \
   --add-data "favicon.svg;." \
+  --add-data "favicon.ico;." \
   --add-data "libs;libs" \
   --add-data "fonts;fonts" \
-  --add-data "static;static" \
   server.py
 ```
 
@@ -108,14 +108,15 @@ MSYS2_ARG_CONV_EXCL='*' pyinstaller --noconfirm --onefile --noconsole \
 
 - `--onefile` — один файл `dist/TIM-DPK.exe`; `--noconsole` — без чёрного окна
   консоли (вывод сервера при этом пишется в `dist/TIM-DPK.log`);
-  `--icon="app.ico"` — иконка exe.
+  `--icon="favicon.ico"` — иконка exe.
 - Разделитель в `--add-data` — **`;`** (синтаксис Windows), даже в Git Bash.
   `MSYS2_ARG_CONV_EXCL='*'` отключает автоконвертацию таких аргументов
   в POSIX-пути — без него `;` в `--add-data` может быть испорчен.
-- В `--add-data` перечислены не только `libs/`, `fonts/` и `static/`, но и
-  `index.html`, `app.js`, `style.css`: сервер отдаёт статику из корня
-  (`static_folder` = папка приложения, `static_url_path=''`), поэтому эти файлы
-  должны лежать в корне распакованного бандла.
+- В `--add-data` перечислены не только `libs/` и `fonts/`, но и
+  `index.html`, `app.js`, `style.css`, `favicon.svg`, `favicon.ico`: сервер
+  отдаёт статику из корня (`static_folder` = папка приложения,
+  `static_url_path=''`), поэтому эти файлы должны лежать в корне
+  распакованного бандла.
 - Если `.exe` запускается и сразу закрывается, пересоберите без `--noconsole`
   (появится консоль с traceback) — это быстрее, чем гадать по логу.
 - Если конвертация IFC падает уже в `.exe`, добавьте
@@ -124,7 +125,7 @@ MSYS2_ARG_CONV_EXCL='*' pyinstaller --noconfirm --onefile --noconsole \
 
 Что нужно знать про готовый файл:
 
-- Размер — сотни мегабайт (у нас ~104 МБ): внутри `ifcopenshell` (≈94 МБ
+- Размер — сотни мегабайт (у нас ~113 МБ): внутри `ifcopenshell` (≈94 МБ
   бинарников и схем), `trimesh`, `numpy`, `shapely`. Это нормально.
 - Первый запуск дольше обычного (5–16 с): `--onefile` распаковывает бандл
   во временную папку при каждом старте. Сервер сам открывает
@@ -150,14 +151,20 @@ MSYS2_ARG_CONV_EXCL='*' pyinstaller --noconfirm --onefile --noconsole \
 
 ### Замена иконки
 
-`app.ico` — **заглушка** (тёмно-зелёный квадрат с белой «Т»). Чтобы поставить
-свою иконку:
+Иконка одна на всё приложение: `favicon.svg` (вкладка браузера) и
+сгенерированный из него `favicon.ico` (иконка `.exe` и фолбэк для старых
+браузеров). Источник правды — SVG: отдельного `app.ico` больше нет, и
+переиспользовать старый `.ico` нельзя — рисунок разъедется с SVG.
 
-1. Положите свой `favicon.svg` (вкладка) в корень проекта и свой `app.ico`
-   (multi-size: 16/32/48/256) в корень, заменив существующие.
-2. Скопируйте `.ico` для старых браузеров: `cp app.ico static/favicon.ico`.
-3. Пересоберите `.exe` командой выше — `--add-data "favicon.svg;."` кладёт SVG
-   внутрь бандла (Flask отдаёт его по `/favicon.svg`), `--icon="app.ico"` меняет
-   иконку в проводнике. Без пересборки новая иконка появится только в браузере
-   при запуске из исходников (`python server.py`).
+1. Замените `favicon.svg` в корне проекта.
+2. Сгенерируйте из него `favicon.ico` в размерах 16/32/48/256, например
+   `magick -background none favicon.svg -define icon:auto-resize=256,48,32,16 favicon.ico`
+   (или скриптом на Pillow: отрисовать SVG в RGBA 256×256 и сохранить
+   `sizes=[(16,16),(32,32),(48,48),(256,256)]`).
+3. Пересоберите `.exe` командой выше — `--icon="favicon.ico"` меняет иконку в
+   проводнике, `--add-data "favicon.ico;."` кладёт файл внутрь бандла, чтобы
+   Flask отдавал его по `/favicon.ico`. Без пересборки новая иконка появится
+   только в браузере при запуске из исходников (`python server.py`).
+4. Windows кеширует значки `.exe`: если в проводнике остался старый рисунок,
+   скопируйте файл под другим именем или очистите кеш значков.
 

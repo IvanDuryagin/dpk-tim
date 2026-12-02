@@ -19,8 +19,7 @@ else:
     BASE_PATH = os.path.dirname(os.path.abspath(__file__))
 
 # static_url_path='' сохранён: index.html ссылается на app.js/style.css/libs/fonts
-# из корня, а не из /static/, поэтому раздаётся весь BASE_PATH (static/ лежит
-# внутри него).
+# из корня, а не из /static/, поэтому раздаётся весь BASE_PATH.
 app = Flask(__name__, static_folder=BASE_PATH, static_url_path='')
 CORS(app)
 
@@ -84,6 +83,23 @@ def favicon():
     return send_from_directory(
         BASE_PATH, 'favicon.svg',
         mimetype='image/svg+xml',
+        max_age=0,
+        conditional=False,
+    )
+
+
+@app.route('/favicon.ico')
+def favicon_ico():
+    """Отдаёт .ico-фолбэк для старых браузеров и иконку из бандла .exe.
+
+    Файл сгенерирован из того же favicon.svg (16/32/48/256), поэтому рисунок
+    во вкладке и в проводнике Windows одинаковый. mimetype фиксируем явно, а
+    conditional=False отключает 304 — иначе после замены иконки браузер может
+    остаться на закешированной старой версии.
+    """
+    return send_from_directory(
+        BASE_PATH, 'favicon.ico',
+        mimetype='image/x-icon',
         max_age=0,
         conditional=False,
     )

@@ -6,11 +6,12 @@
     <title>ТИМ-ДПК | 3D Просмотрщик IFC</title>
 
     <!-- Иконка вкладки. Основная — SVG из корня (масштабируется без потерь и
-         читается в обеих темах); .ico из static/ оставлен фолбэком для старых
-         браузеров, он же копия app.ico — иконки .exe. Пути абсолютные от корня,
-         потому что Flask раздаёт статику с static_url_path='' (BASE_PATH). -->
+         читается в обеих темах); favicon.ico — тот же рисунок, отрендеренный из
+         этого SVG (16/32/48/256), фолбэк для старых браузеров. Оба файла лежат
+         в корне и в бандле .exe, потому что Flask раздаёт статику с
+         static_url_path='' (BASE_PATH). Пути абсолютные от корня. -->
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
+    <link rel="icon" type="image/x-icon" href="/favicon.ico">
     <link rel="apple-touch-icon" href="/favicon.svg">
     <!-- Цвет системной полосы браузера = поверхность панелей и модальных окон
          (--bg-modal из :root, тёмная тема по умолчанию). --bg-panel и --bg-base
